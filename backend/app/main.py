@@ -7,10 +7,15 @@ from fastapi import FastAPI
 import httpx
 import redis.asyncio as aioredis
 
+from app.api.eval_hooks import router as eval_hooks_router
+from app.api.gateway import router as gateway_router
 from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_error_handlers
 from app.db.session import create_engine_and_sessionmaker
+from app.providers.gemini_adapter import GeminiAdapter
+from app.providers.openai_adapter import OpenAIAdapter
+from app.providers.registry import ProviderRegistry
 
 
 @asynccontextmanager
@@ -20,11 +25,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine, session_factory = create_engine_and_sessionmaker(settings)
     redis_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0))
+    provider_registry = ProviderRegistry(
+        {
+            "openai": OpenAIAdapter(
+                http_client=http_client,
+                api_key=settings.OPENAI_API_KEY,
+            ),
+            "gemini": GeminiAdapter(
+                http_client=http_client,
+                api_key=settings.GEMINI_API_KEY,
+            ),
+        }
+    )
 
     app.state.db_engine = engine
     app.state.db_session_factory = session_factory
     app.state.redis = redis_client
     app.state.http_client = http_client
+    app.state.provider_registry = provider_registry
 
     try:
         yield
@@ -45,6 +63,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = resolved_settings
     register_error_handlers(application)
     application.include_router(health_router)
+    application.include_router(gateway_router)
+    application.include_router(eval_hooks_router)
     return application
 
 
