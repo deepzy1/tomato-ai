@@ -1,0 +1,42 @@
+"""Health and readiness endpoints."""
+
+from fastapi import APIRouter, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+router = APIRouter(tags=["health"])
+
+
+@router.get("/health")
+async def health_check(request: Request) -> JSONResponse:
+    """Verify PostgreSQL and Redis connectivity and return service readiness."""
+    settings = request.app.state.settings
+    postgres_status = "error"
+    redis_status = "error"
+
+    try:
+        session_factory = request.app.state.db_session_factory
+        async with session_factory() as session:
+            await session.execute(text("SELECT 1"))
+        postgres_status = "connected"
+    except Exception:
+        postgres_status = "error"
+
+    try:
+        redis_client = request.app.state.redis
+        if await redis_client.ping():
+            redis_status = "connected"
+    except Exception:
+        redis_status = "error"
+
+    is_healthy = postgres_status == "connected" and redis_status == "connected"
+    payload = {
+        "status": "ok" if is_healthy else "degraded",
+        "postgres": postgres_status,
+        "redis": redis_status,
+        "version": settings.APP_VERSION,
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if is_healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
