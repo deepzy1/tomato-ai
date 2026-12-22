@@ -1,6 +1,7 @@
 """Common provider interface, normalized DTOs, and provider error types."""
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,6 +32,8 @@ class NormalizedMessage(BaseModel):
     role: str
     content: str | list[dict[str, Any]] | None = None
     name: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
 
 
 class NormalizedChatRequest(BaseModel):
@@ -45,6 +48,9 @@ class NormalizedChatRequest(BaseModel):
     top_p: float | None = None
     stop: str | list[str] | None = None
     stream: bool = False
+    stream_options: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
     user: str | None = None
 
 
@@ -61,6 +67,7 @@ class NormalizedChoiceMessage(BaseModel):
 
     role: str = "assistant"
     content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class NormalizedChoice(BaseModel):
@@ -82,6 +89,64 @@ class NormalizedChatResponse(BaseModel):
     usage: NormalizedUsage = Field(default_factory=NormalizedUsage)
 
 
+class NormalizedStreamDelta(BaseModel):
+    """Incremental assistant delta in an SSE chunk."""
+
+    role: str | None = None
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize only populated delta fields per OpenAI SSE conventions."""
+        data: dict[str, Any] = {}
+        if self.role is not None:
+            data["role"] = self.role
+        if self.content is not None:
+            data["content"] = self.content
+        if self.tool_calls is not None:
+            data["tool_calls"] = self.tool_calls
+        return data
+
+
+class NormalizedStreamChoice(BaseModel):
+    """Single choice item inside a streaming chunk."""
+
+    index: int = 0
+    delta: NormalizedStreamDelta = Field(default_factory=NormalizedStreamDelta)
+    finish_reason: str | None = None
+
+
+class NormalizedStreamChunk(BaseModel):
+    """Normalized OpenAI chat.completion.chunk SSE payload."""
+
+    id: str
+    object: str = "chat.completion.chunk"
+    created: int
+    model: str
+    choices: list[NormalizedStreamChoice] = Field(default_factory=list)
+    usage: NormalizedUsage | None = None
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize into an OpenAI-compatible chat.completion.chunk dictionary."""
+        payload: dict[str, Any] = {
+            "id": self.id,
+            "object": self.object,
+            "created": self.created,
+            "model": self.model,
+            "choices": [
+                {
+                    "index": choice.index,
+                    "delta": choice.delta.to_openai_dict(),
+                    "finish_reason": choice.finish_reason,
+                }
+                for choice in self.choices
+            ],
+        }
+        if self.usage is not None:
+            payload["usage"] = self.usage.model_dump()
+        return payload
+
+
 class BaseLLMProvider(ABC):
     """Abstract base interface implemented by every LLM provider adapter."""
 
@@ -91,6 +156,14 @@ class BaseLLMProvider(ABC):
     async def chat_completion(
         self,
         request: NormalizedChatRequest,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 20.0,
     ) -> NormalizedChatResponse:
         """Execute a non-streaming chat completion request."""
+
+    @abstractmethod
+    def chat_completion_stream(
+        self,
+        request: NormalizedChatRequest,
+        timeout_sec: float = 30.0,
+    ) -> AsyncIterator[NormalizedStreamChunk]:
+        """Execute a streaming chat completion request yielding normalized chunks."""

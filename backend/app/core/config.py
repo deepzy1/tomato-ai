@@ -34,6 +34,16 @@ class Settings(BaseSettings):
     ENABLE_EVAL_TEST_HOOKS: bool = False
     USD_TO_INR_RATE: float = 85.0
 
+    # Gateway resilience & reliability settings (Session 3)
+    PROVIDER_CONNECT_TIMEOUT_SEC: float = 3.0
+    PROVIDER_READ_TIMEOUT_SEC: float = 20.0
+    PROVIDER_STREAM_TIMEOUT_SEC: float = 30.0
+    RETRY_BACKOFF_MS: int = 150
+    CB_FAILURE_THRESHOLD: int = 5
+    CB_COOLDOWN_SECONDS: float = 30.0
+    CB_FAILURE_WINDOW_SECONDS: int = 60
+    ASYNC_USAGE_WORKER_ENABLED: bool = False
+
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 20
     DB_ECHO: bool = False

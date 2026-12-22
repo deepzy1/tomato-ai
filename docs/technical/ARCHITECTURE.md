@@ -77,7 +77,7 @@ sequenceDiagram
 - **Common Interface (`BaseLLMProvider`):** Both `OpenAIAdapter` and `GeminiAdapter` normalize OpenAI-format `messages`, `tools`, `tool_choice`, `temperature`, `max_tokens`, `stream`, and `response_format` into provider-native HTTP requests (`httpx.AsyncClient`) and emit standardized OpenAI responses/SSE chunks.
 - **Gemini Compatibility:** Uses `httpx` directly against the Gemini OpenAI-compatible or `generateContent`/`streamGenerateContent` REST API (normalized cleanly to OpenAI `chat.completion` and `chat.completion.chunk` payloads including `tool_calls` and `usage`).
 - **Circuit Breaker State Machine (per provider, shared in Redis):**
-  - `CLOSED`: Normal traffic; failure counter increments on 429/5xx/timeout (note: intentional `X-Tomato-Chaos` simulation triggers per-request failure & fallback; configurable whether chaos increments global CB or simulates failure cleanly — see Technical Design).
+  - `CLOSED`: Normal traffic; failure counter increments on real upstream 429/5xx/timeout errors. Intentional `X-Tomato-Chaos: fail-provider=<name>` simulates an isolated per-request failure and immediate fallback without tripping the global Redis circuit breaker (preventing a chaos test from poisoning unrelated parallel requests).
   - `OPEN`: After `5` consecutive failures within `60s`, circuit opens for `30s`. Requests skip this provider immediately in `< 1ms` and route to fallback.
   - `HALF-OPEN`: After `30s` cooldown, 1 probe request is allowed. Success resets state to `CLOSED`; failure re-opens for another `30s`.
 

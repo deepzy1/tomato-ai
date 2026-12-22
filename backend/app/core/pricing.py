@@ -29,6 +29,22 @@ MODEL_PRICING_CATALOG: dict[str, ModelPricing] = {
         quality_tier="standard",
         baseline_latency_ms=650,
     ),
+    "gemini-3.5-flash-lite": ModelPricing(
+        model="gemini-3.5-flash-lite",
+        provider="gemini",
+        input_inr_per_1k=Decimal("0.0085"),
+        output_inr_per_1k=Decimal("0.0340"),
+        quality_tier="standard",
+        baseline_latency_ms=650,
+    ),
+    "gemini-3-flash-preview": ModelPricing(
+        model="gemini-3-flash-preview",
+        provider="gemini",
+        input_inr_per_1k=Decimal("0.0425"),
+        output_inr_per_1k=Decimal("0.1700"),
+        quality_tier="flagship",
+        baseline_latency_ms=900,
+    ),
     "gpt-4o-mini": ModelPricing(
         model="gpt-4o-mini",
         provider="openai",

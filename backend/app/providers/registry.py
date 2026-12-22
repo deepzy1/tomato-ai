@@ -14,6 +14,8 @@ _EXPLICIT_MODEL_PROVIDERS: dict[str, str] = {
     "gpt-4o-mini": "openai",
     "gpt-4o": "openai",
     "gemini-2.0-flash": "gemini",
+    "gemini-3.5-flash-lite": "gemini",
+    "gemini-3-flash-preview": "gemini",
     "gemini-1.5-pro": "gemini",
 }
 

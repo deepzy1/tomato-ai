@@ -331,8 +331,17 @@ async def test_gateway_error_paths_emit_traces(settings: Settings) -> None:
             json={"error": {"message": "Upstream internal error"}},
         )
     )
+    respx.post(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    ).mock(
+        return_value=httpx.Response(
+            503,
+            json={"error": {"message": "Gemini upstream unavailable"}},
+        )
+    )
 
-    app = create_app(settings)
+    fast_settings = settings.model_copy(update={"RETRY_BACKOFF_MS": 0})
+    app = create_app(fast_settings)
     async with app.router.lifespan_context(app):
         app.state.provider_registry = ProviderRegistry(
             {
@@ -354,18 +363,6 @@ async def test_gateway_error_paths_emit_traces(settings: Settings) -> None:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://testserver"
             ) as ac:
-                resp_stream = await ac.post(
-                    "/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {raw_key}"},
-                    json={
-                        "model": "gpt-4o-mini",
-                        "messages": [{"role": "user", "content": "stream test"}],
-                        "stream": True,
-                    },
-                )
-                assert resp_stream.status_code == 400
-                assert resp_stream.json()["error"]["code"] == "unsupported_parameter"
-
                 resp_upstream_err = await ac.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {raw_key}"},
@@ -374,15 +371,27 @@ async def test_gateway_error_paths_emit_traces(settings: Settings) -> None:
                         "messages": [{"role": "user", "content": "fail upstream"}],
                     },
                 )
-                assert resp_upstream_err.status_code == 502
+                assert resp_upstream_err.status_code == 503
                 assert resp_upstream_err.json()["error"]["code"] == "provider_unavailable"
 
             new_stream_len = await redis_client.xlen(TRACE_STREAM_KEY)
-            assert new_stream_len >= initial_stream_len + 2
+            assert new_stream_len >= initial_stream_len + 1
             recent_entries = await redis_client.xrevrange(TRACE_STREAM_KEY, count=1)
             latest_payload = json.loads(recent_entries[0][1]["data"])
             assert latest_payload["team_id"] == team_id
-            assert latest_payload["status_code"] == 502
+            assert latest_payload["status_code"] == 503
             assert latest_payload["error_code"] == "provider_unavailable"
         finally:
+            await redis_client.delete(
+                "cb:openai:state",
+                "cb:openai:failures",
+                "cb:openai:opened_at",
+                "cb:openai:probe_lock",
+                "cb:gemini:state",
+                "cb:gemini:failures",
+                "cb:gemini:opened_at",
+                "cb:gemini:probe_lock",
+                f"budget:team:{team_id}:inr",
+                f"budget:team:{team_id}:tokens",
+            )
             await _cleanup_test_team_and_cache(settings, team_id, raw_key, redis_client)

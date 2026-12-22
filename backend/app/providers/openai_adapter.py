@@ -1,5 +1,7 @@
 """OpenAI chat completions provider adapter using httpx.AsyncClient."""
 
+from collections.abc import AsyncIterator
+import json
 import time
 from typing import Any
 from uuid import uuid4
@@ -12,6 +14,9 @@ from app.providers.base import (
     NormalizedChatResponse,
     NormalizedChoice,
     NormalizedChoiceMessage,
+    NormalizedStreamChoice,
+    NormalizedStreamChunk,
+    NormalizedStreamDelta,
     NormalizedUsage,
     ProviderCallError,
 )
@@ -30,7 +35,7 @@ def _extract_error_detail(response: httpx.Response) -> str:
 
 
 class OpenAIAdapter(BaseLLMProvider):
-    """Async adapter for OpenAI /v1/chat/completions."""
+    """Async adapter for OpenAI /v1/chat/completions (non-streaming and SSE streaming)."""
 
     name = "openai"
 
@@ -39,28 +44,43 @@ class OpenAIAdapter(BaseLLMProvider):
         http_client: httpx.AsyncClient,
         api_key: str | None,
         base_url: str = "https://api.openai.com/v1",
+        connect_timeout_sec: float = 3.0,
     ) -> None:
         self._http_client = http_client
         self._api_key = (api_key or "").strip()
         self._base_url = base_url.rstrip("/")
+        self._connect_timeout_sec = connect_timeout_sec
 
-    def build_payload(self, request: NormalizedChatRequest) -> dict[str, Any]:
+    def build_payload(
+        self,
+        request: NormalizedChatRequest,
+        *,
+        stream: bool = False,
+    ) -> dict[str, Any]:
         """Build an OpenAI /chat/completions request payload."""
         messages: list[dict[str, Any]] = []
         for msg in request.messages:
             item: dict[str, Any] = {
                 "role": msg.role,
-                "content": "" if msg.content is None else msg.content,
+                "content": "" if (msg.content is None and msg.tool_calls is None) else msg.content,
             }
             if msg.name is not None:
                 item["name"] = msg.name
+            if msg.tool_calls is not None:
+                item["tool_calls"] = msg.tool_calls
+            if msg.tool_call_id is not None:
+                item["tool_call_id"] = msg.tool_call_id
             messages.append(item)
 
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
-            "stream": False,
+            "stream": stream,
         }
+        if stream:
+            opts = dict(request.stream_options or {})
+            opts["include_usage"] = True
+            payload["stream_options"] = opts
         if request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.max_tokens is not None:
@@ -69,14 +89,21 @@ class OpenAIAdapter(BaseLLMProvider):
             payload["top_p"] = request.top_p
         if request.stop is not None:
             payload["stop"] = request.stop
+        if request.tools is not None:
+            payload["tools"] = request.tools
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
         if request.user is not None:
             payload["user"] = request.user
         return payload
 
+    def _build_timeout(self, read_timeout_sec: float) -> httpx.Timeout:
+        return httpx.Timeout(read_timeout_sec, connect=self._connect_timeout_sec)
+
     async def chat_completion(
         self,
         request: NormalizedChatRequest,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 20.0,
     ) -> NormalizedChatResponse:
         """Call OpenAI /v1/chat/completions and normalize into NormalizedChatResponse."""
         if not self._api_key:
@@ -92,14 +119,14 @@ class OpenAIAdapter(BaseLLMProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        payload = self.build_payload(request)
+        payload = self.build_payload(request, stream=False)
 
         try:
             response = await self._http_client.post(
                 url,
                 headers=headers,
                 json=payload,
-                timeout=timeout_sec,
+                timeout=self._build_timeout(timeout_sec),
             )
         except httpx.TimeoutException as exc:
             raise ProviderCallError(
@@ -137,6 +164,78 @@ class OpenAIAdapter(BaseLLMProvider):
 
         return self.parse_response(data, fallback_model=request.model)
 
+    async def chat_completion_stream(
+        self,
+        request: NormalizedChatRequest,
+        timeout_sec: float = 30.0,
+    ) -> AsyncIterator[NormalizedStreamChunk]:
+        """Stream OpenAI /v1/chat/completions SSE frames as NormalizedStreamChunks."""
+        if not self._api_key:
+            raise ProviderCallError(
+                status_code=503,
+                detail="OPENAI_API_KEY is not configured",
+                provider=self.name,
+                retryable=False,
+            )
+
+        url = f"{self._base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = self.build_payload(request, stream=True)
+
+        try:
+            async with self._http_client.stream(
+                "POST",
+                url,
+                headers=headers,
+                json=payload,
+                timeout=self._build_timeout(timeout_sec),
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    retryable = response.status_code == 429 or response.status_code >= 500
+                    raise ProviderCallError(
+                        status_code=response.status_code,
+                        detail=_extract_error_detail(response),
+                        provider=self.name,
+                        retryable=retryable,
+                    )
+
+                async for line in response.aiter_lines():
+                    stripped = line.strip()
+                    if not stripped or not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+
+                    try:
+                        chunk_data = json.loads(data_str)
+                    except ValueError:
+                        continue
+
+                    yield self.parse_stream_chunk(chunk_data, fallback_model=request.model)
+        except ProviderCallError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise ProviderCallError(
+                status_code=504,
+                detail=f"OpenAI stream timed out: {exc}",
+                provider=self.name,
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise ProviderCallError(
+                status_code=502,
+                detail=f"OpenAI stream network error: {exc}",
+                provider=self.name,
+                retryable=True,
+            ) from exc
+
     def parse_response(
         self,
         data: dict[str, Any],
@@ -147,12 +246,14 @@ class OpenAIAdapter(BaseLLMProvider):
         choices: list[NormalizedChoice] = []
         for idx, item in enumerate(raw_choices):
             msg = item.get("message") or {}
+            tool_calls = msg.get("tool_calls")
             choices.append(
                 NormalizedChoice(
                     index=int(item.get("index", idx)),
                     message=NormalizedChoiceMessage(
                         role=str(msg.get("role", "assistant")),
                         content=msg.get("content"),
+                        tool_calls=tool_calls if isinstance(tool_calls, list) else None,
                     ),
                     finish_reason=item.get("finish_reason", "stop"),
                 )
@@ -174,4 +275,48 @@ class OpenAIAdapter(BaseLLMProvider):
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
             ),
+        )
+
+    def parse_stream_chunk(
+        self,
+        data: dict[str, Any],
+        fallback_model: str,
+    ) -> NormalizedStreamChunk:
+        """Normalize a single OpenAI SSE JSON chunk."""
+        raw_choices = data.get("choices") or []
+        choices: list[NormalizedStreamChoice] = []
+        for idx, item in enumerate(raw_choices):
+            delta = item.get("delta") or {}
+            raw_tool_calls = delta.get("tool_calls")
+            choices.append(
+                NormalizedStreamChoice(
+                    index=int(item.get("index", idx)),
+                    delta=NormalizedStreamDelta(
+                        role=delta.get("role"),
+                        content=delta.get("content"),
+                        tool_calls=raw_tool_calls if isinstance(raw_tool_calls, list) else None,
+                    ),
+                    finish_reason=item.get("finish_reason"),
+                )
+            )
+
+        usage_obj: NormalizedUsage | None = None
+        raw_usage = data.get("usage")
+        if isinstance(raw_usage, dict):
+            p_tok = int(raw_usage.get("prompt_tokens", 0))
+            c_tok = int(raw_usage.get("completion_tokens", 0))
+            t_tok = int(raw_usage.get("total_tokens", p_tok + c_tok))
+            usage_obj = NormalizedUsage(
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=t_tok,
+            )
+
+        return NormalizedStreamChunk(
+            id=str(data.get("id") or f"chatcmpl_{uuid4().hex[:24]}"),
+            object="chat.completion.chunk",
+            created=int(data.get("created") or time.time()),
+            model=str(data.get("model") or fallback_model),
+            choices=choices,
+            usage=usage_obj,
         )

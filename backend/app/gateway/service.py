@@ -1,8 +1,13 @@
-"""Core gateway hot-path orchestration service (Session 2 scope)."""
+"""Core gateway hot-path orchestration service (Session 3: streaming, tools, routing, CB, chaos, limits)."""
 
-from decimal import Decimal
-import time
+import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from decimal import Decimal
+import json
+import logging
+import random
+import time
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -11,6 +16,18 @@ from app.core.config import Settings
 from app.core.errors import GatewayError
 from app.core.pricing import calculate_cost_inr
 from app.gateway.auth import AuthenticatedTeam, authenticate_api_key
+from app.gateway.circuit_breaker import CircuitBreaker
+from app.gateway.rate_limit import (
+    enforce_rpm_limit,
+    enforce_team_budget,
+    record_usage_and_spend,
+)
+from app.gateway.router import (
+    RouteCandidate,
+    parse_chaos_header,
+    record_provider_latency,
+    resolve_route_candidates,
+)
 from app.gateway.schemas import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -26,10 +43,15 @@ from app.observability.stream_publisher import (
 )
 from app.providers.base import (
     NormalizedChatRequest,
+    NormalizedChatResponse,
     NormalizedMessage,
+    NormalizedStreamChunk,
+    NormalizedUsage,
     ProviderCallError,
 )
 from app.providers.registry import ProviderRegistry
+
+logger = logging.getLogger(__name__)
 
 
 def _summarize_messages(messages: list[ChatMessage]) -> str:
@@ -54,9 +76,14 @@ def _content_to_text(content: str | list[dict[str, Any]] | None) -> str:
     ).strip()
 
 
+def _estimate_prompt_tokens(messages: list[ChatMessage]) -> int:
+    total_chars = sum(len(_content_to_text(m.content)) for m in messages)
+    return max(1, total_chars // 4)
+
+
 @dataclass(frozen=True)
 class GatewayResult:
-    """Result returned by GatewayService for HTTP serialization."""
+    """Result returned by GatewayService for non-streaming HTTP serialization."""
 
     response: ChatCompletionResponse
     trace_id: str
@@ -68,8 +95,19 @@ class GatewayResult:
     headers: dict[str, str]
 
 
+@dataclass(frozen=True)
+class GatewayStreamResult:
+    """Result returned by GatewayService for SSE StreamingResponse serialization."""
+
+    stream: AsyncIterator[str]
+    trace_id: str
+    provider: str
+    model: str
+    headers: dict[str, str]
+
+
 class GatewayService:
-    """Orchestrates authentication, model resolution, provider invocation, and trace emission."""
+    """Orchestrates auth, limits, routing, chaos/CB/retries, streaming/tools, and trace emission."""
 
     def __init__(
         self,
@@ -78,22 +116,66 @@ class GatewayService:
         redis_client: Any,
         session_factory: async_sessionmaker[AsyncSession],
         provider_registry: ProviderRegistry,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self._settings = settings
         self._redis = redis_client
         self._session_factory = session_factory
         self._registry = provider_registry
+        self._cb = circuit_breaker or CircuitBreaker(
+            redis_client=redis_client,
+            failure_threshold=settings.CB_FAILURE_THRESHOLD,
+            cooldown_seconds=settings.CB_COOLDOWN_SECONDS,
+            failure_window_seconds=settings.CB_FAILURE_WINDOW_SECONDS,
+        )
+
+    def _jittered_backoff_sec(self) -> float:
+        base_ms = max(0, self._settings.RETRY_BACKOFF_MS)
+        if base_ms == 0:
+            return 0.0
+        return (base_ms / 1000.0) * random.uniform(0.8, 1.2)
+
+    def _build_normalized_request(
+        self,
+        payload: ChatCompletionRequest,
+        model_name: str,
+    ) -> NormalizedChatRequest:
+        return NormalizedChatRequest(
+            model=model_name,
+            messages=[
+                NormalizedMessage(
+                    role=msg.role,
+                    content=msg.content,
+                    name=msg.name,
+                    tool_calls=msg.tool_calls,
+                    tool_call_id=msg.tool_call_id,
+                )
+                for msg in payload.messages
+            ],
+            temperature=payload.temperature,
+            max_tokens=payload.max_tokens,
+            top_p=payload.top_p,
+            stop=payload.stop,
+            stream=payload.stream,
+            stream_options=payload.stream_options,
+            tools=payload.tools,
+            tool_choice=payload.tool_choice,
+            user=payload.user,
+        )
 
     async def handle_chat_completion(
         self,
         authorization: str | None,
         payload: ChatCompletionRequest,
-    ) -> GatewayResult:
-        """Process a non-streaming POST /v1/chat/completions request."""
+        chaos_header: str | None = None,
+    ) -> GatewayResult | GatewayStreamResult:
+        """Process a POST /v1/chat/completions request (streaming or non-streaming)."""
         req_start = time.perf_counter()
         trace_id = generate_trace_id()
         timeline: list[dict[str, Any]] = []
+        prompt_summary = _summarize_messages(payload.messages)
 
+        # 1. Authentication (SHA-256 + Redis cache -> Postgres fallback)
         auth_start = time.perf_counter()
         team_ctx: AuthenticatedTeam = await authenticate_api_key(
             authorization=authorization,
@@ -108,32 +190,95 @@ class GatewayService:
             }
         )
 
-        if payload.stream:
+        # 2. Per-key RPM Rate Limit
+        rl_start = time.perf_counter()
+        try:
+            rpm_count = await enforce_rpm_limit(self._redis, team_ctx)
+        except GatewayError as exc:
+            timeline.append(
+                {
+                    "stage": "rate_limit",
+                    "duration_ms": int((time.perf_counter() - rl_start) * 1000),
+                    "blocked": True,
+                }
+            )
             await self._emit_error_trace(
                 trace_id=trace_id,
                 team_ctx=team_ctx,
                 requested_model=payload.model,
                 resolved_model=payload.model,
                 provider="none",
-                status_code=400,
-                error_code="unsupported_parameter",
-                prompt_summary=_summarize_messages(payload.messages),
-                response_summary="Streaming is not enabled in Session 2",
+                status_code=exc.status_code,
+                error_code=exc.code,
+                prompt_summary=prompt_summary,
+                response_summary=exc.message,
                 latency_ms=int((time.perf_counter() - req_start) * 1000),
                 timeline=timeline,
             )
-            raise GatewayError(
-                status_code=400,
-                message="Streaming (stream=true) is not supported in Session 2",
-                error_type="invalid_request_error",
-                code="unsupported_parameter",
-                param="stream",
-            )
+            raise
+        timeline.append(
+            {
+                "stage": "rate_limit",
+                "duration_ms": int((time.perf_counter() - rl_start) * 1000),
+                "count": rpm_count,
+                "limit": team_ctx.rpm_limit,
+            }
+        )
 
-        route_start = time.perf_counter()
+        # 3. Per-team INR & Token Budget Check
+        budget_start = time.perf_counter()
         try:
-            target = self._registry.resolve(payload.model, team_ctx.routing_policy)
-        except KeyError as exc:
+            await enforce_team_budget(self._redis, self._session_factory, team_ctx)
+        except GatewayError as exc:
+            timeline.append(
+                {
+                    "stage": "budget_check",
+                    "duration_ms": int((time.perf_counter() - budget_start) * 1000),
+                    "blocked": True,
+                }
+            )
+            await self._emit_error_trace(
+                trace_id=trace_id,
+                team_ctx=team_ctx,
+                requested_model=payload.model,
+                resolved_model=payload.model,
+                provider="none",
+                status_code=exc.status_code,
+                error_code=exc.code,
+                prompt_summary=prompt_summary,
+                response_summary=exc.message,
+                latency_ms=int((time.perf_counter() - req_start) * 1000),
+                timeline=timeline,
+            )
+            raise
+        timeline.append(
+            {
+                "stage": "budget_check",
+                "duration_ms": int((time.perf_counter() - budget_start) * 1000),
+            }
+        )
+
+        # 4. Route Resolution + Chaos Header Parsing
+        route_start = time.perf_counter()
+        chaos_provider = parse_chaos_header(chaos_header)
+        candidates = await resolve_route_candidates(
+            requested_model=payload.model,
+            routing_policy=team_ctx.routing_policy,
+            registry=self._registry,
+            redis_client=self._redis,
+        )
+        timeline.append(
+            {
+                "stage": "route_resolve",
+                "duration_ms": int((time.perf_counter() - route_start) * 1000),
+                "candidates": [
+                    f"{c.provider_name}/{c.model_name}" for c in candidates
+                ],
+                "chaos_target": chaos_provider,
+            }
+        )
+
+        if not candidates:
             await self._emit_error_trace(
                 trace_id=trace_id,
                 team_ctx=team_ctx,
@@ -142,172 +287,664 @@ class GatewayService:
                 provider="none",
                 status_code=503,
                 error_code="provider_unavailable",
-                prompt_summary=_summarize_messages(payload.messages),
-                response_summary=str(exc),
+                prompt_summary=prompt_summary,
+                response_summary="No registered LLM providers available",
                 latency_ms=int((time.perf_counter() - req_start) * 1000),
                 timeline=timeline,
             )
             raise GatewayError(
                 status_code=503,
-                message=str(exc),
+                message="No registered LLM providers available",
                 error_type="upstream_error",
                 code="provider_unavailable",
-            ) from exc
-
-        timeline.append(
-            {
-                "stage": "route_resolve",
-                "duration_ms": int((time.perf_counter() - route_start) * 1000),
-                "provider": target.provider_name,
-                "model": target.model_name,
-            }
-        )
-
-        normalized_req = NormalizedChatRequest(
-            model=target.model_name,
-            messages=[
-                NormalizedMessage(
-                    role=msg.role,
-                    content=msg.content,
-                    name=msg.name,
-                )
-                for msg in payload.messages
-            ],
-            temperature=payload.temperature,
-            max_tokens=payload.max_tokens,
-            top_p=payload.top_p,
-            stop=payload.stop,
-            stream=False,
-            user=payload.user,
-        )
-
-        upstream_start = time.perf_counter()
-        try:
-            provider_resp = await target.adapter.chat_completion(normalized_req)
-        except ProviderCallError as exc:
-            upstream_ms = int((time.perf_counter() - upstream_start) * 1000)
-            total_ms = int((time.perf_counter() - req_start) * 1000)
-            mapped_status = (
-                exc.status_code
-                if exc.status_code in (400, 422, 502, 503)
-                else 502
             )
-            error_code = "provider_unavailable" if mapped_status in (502, 503) else "provider_error"
-            timeline.append(
-                {
-                    "stage": "provider_call",
-                    "duration_ms": upstream_ms,
-                    "provider": target.provider_name,
-                    "error": exc.detail,
-                }
-            )
-            await self._emit_error_trace(
+
+        if payload.stream:
+            return await self._execute_streaming_with_fallback(
+                req_start=req_start,
                 trace_id=trace_id,
                 team_ctx=team_ctx,
-                requested_model=payload.model,
-                resolved_model=target.model_name,
-                provider=target.provider_name,
-                status_code=mapped_status,
-                error_code=error_code,
-                prompt_summary=_summarize_messages(payload.messages),
-                response_summary=exc.detail,
-                latency_ms=total_ms,
+                payload=payload,
+                prompt_summary=prompt_summary,
+                candidates=candidates,
+                chaos_provider=chaos_provider,
                 timeline=timeline,
             )
-            raise GatewayError(
-                status_code=mapped_status,
-                message=f"Upstream provider '{target.provider_name}' error: {exc.detail}",
-                error_type="upstream_error",
-                code=error_code,
-            ) from exc
 
-        upstream_ms = int((time.perf_counter() - upstream_start) * 1000)
-        timeline.append(
-            {
-                "stage": "provider_call",
-                "duration_ms": upstream_ms,
-                "provider": target.provider_name,
-                "model": target.model_name,
-            }
+        return await self._execute_non_streaming_with_fallback(
+            req_start=req_start,
+            trace_id=trace_id,
+            team_ctx=team_ctx,
+            payload=payload,
+            prompt_summary=prompt_summary,
+            candidates=candidates,
+            chaos_provider=chaos_provider,
+            timeline=timeline,
         )
 
-        cost_inr = calculate_cost_inr(
-            model=target.model_name,
-            prompt_tokens=provider_resp.usage.prompt_tokens,
-            completion_tokens=provider_resp.usage.completion_tokens,
-            usd_to_inr_rate=self._settings.USD_TO_INR_RATE,
-        )
+    async def _execute_non_streaming_with_fallback(
+        self,
+        *,
+        req_start: float,
+        trace_id: str,
+        team_ctx: AuthenticatedTeam,
+        payload: ChatCompletionRequest,
+        prompt_summary: str,
+        candidates: list[RouteCandidate],
+        chaos_provider: str | None,
+        timeline: list[dict[str, Any]],
+    ) -> GatewayResult:
+        fallback_used = False
+        fallback_reason: str | None = None
+        last_error: ProviderCallError | None = None
 
-        response_model = ChatCompletionResponse(
-            id=provider_resp.id,
-            object="chat.completion",
-            created=provider_resp.created,
-            model=provider_resp.model,
-            choices=[
-                ChatCompletionChoice(
-                    index=choice.index,
-                    message=ChatCompletionResponseMessage(
-                        role=choice.message.role,
-                        content=choice.message.content,
-                    ),
-                    finish_reason=choice.finish_reason,
+        for idx, candidate in enumerate(candidates):
+            if chaos_provider == candidate.provider_name:
+                # Chaos Isolation: fail this request on target provider without tripping global CB.
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = f"chaos_header:fail-provider={candidate.provider_name}"
+                last_error = ProviderCallError(
+                    status_code=503,
+                    detail=f"Simulated chaos failure for provider '{candidate.provider_name}'",
+                    provider=candidate.provider_name,
+                    retryable=True,
                 )
-                for choice in provider_resp.choices
-            ],
-            usage=UsageInfo(
-                prompt_tokens=provider_resp.usage.prompt_tokens,
-                completion_tokens=provider_resp.usage.completion_tokens,
-                total_tokens=provider_resp.usage.total_tokens,
-            ),
+                timeline.append(
+                    {
+                        "stage": "chaos_skip",
+                        "provider": candidate.provider_name,
+                        "model": candidate.model_name,
+                    }
+                )
+                continue
+
+            allowed, cb_state = await self._cb.allow_request(candidate.provider_name)
+            if not allowed:
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = f"circuit_open:{candidate.provider_name}"
+                last_error = ProviderCallError(
+                    status_code=503,
+                    detail=f"Circuit breaker {cb_state} for provider '{candidate.provider_name}'",
+                    provider=candidate.provider_name,
+                    retryable=True,
+                )
+                timeline.append(
+                    {
+                        "stage": "circuit_breaker_skip",
+                        "provider": candidate.provider_name,
+                        "state": cb_state,
+                    }
+                )
+                continue
+
+            if idx > 0 and not fallback_used:
+                fallback_used = True
+
+            normalized_req = self._build_normalized_request(payload, candidate.model_name)
+            provider_resp, upstream_ms, attempt_err = await self._call_with_single_retry(
+                candidate=candidate,
+                normalized_req=normalized_req,
+                timeline=timeline,
+            )
+
+            if provider_resp is not None:
+                await self._cb.record_success(candidate.provider_name)
+                await record_provider_latency(
+                    self._redis, candidate.provider_name, float(upstream_ms)
+                )
+
+                resolved_model = provider_resp.model or candidate.model_name
+                cost_inr = calculate_cost_inr(
+                    model=resolved_model,
+                    prompt_tokens=provider_resp.usage.prompt_tokens,
+                    completion_tokens=provider_resp.usage.completion_tokens,
+                    usd_to_inr_rate=self._settings.USD_TO_INR_RATE,
+                )
+
+                await record_usage_and_spend(
+                    redis_client=self._redis,
+                    session_factory=self._session_factory,
+                    team_id=team_ctx.team_id,
+                    api_key_id=team_ctx.api_key_id,
+                    cost_inr=cost_inr,
+                    total_tokens=provider_resp.usage.total_tokens,
+                    sync_postgres=not self._settings.ASYNC_USAGE_WORKER_ENABLED,
+                )
+
+                response_model = ChatCompletionResponse(
+                    id=provider_resp.id,
+                    object="chat.completion",
+                    created=provider_resp.created,
+                    model=resolved_model,
+                    choices=[
+                        ChatCompletionChoice(
+                            index=choice.index,
+                            message=ChatCompletionResponseMessage(
+                                role=choice.message.role,
+                                content=choice.message.content,
+                                tool_calls=choice.message.tool_calls,
+                            ),
+                            finish_reason=choice.finish_reason,
+                        )
+                        for choice in provider_resp.choices
+                    ],
+                    usage=UsageInfo(
+                        prompt_tokens=provider_resp.usage.prompt_tokens,
+                        completion_tokens=provider_resp.usage.completion_tokens,
+                        total_tokens=provider_resp.usage.total_tokens,
+                    ),
+                )
+
+                total_ms = int((time.perf_counter() - req_start) * 1000)
+                gateway_overhead_ms = max(0, total_ms - upstream_ms)
+                response_text = self._extract_response_summary(response_model)
+
+                trace_event = build_trace_event(
+                    trace_id=trace_id,
+                    team_id=team_ctx.team_id,
+                    api_key_id=team_ctx.api_key_id,
+                    requested_model=payload.model,
+                    resolved_model=resolved_model,
+                    provider=candidate.provider_name,
+                    routing_policy=team_ctx.routing_policy,
+                    input_tokens=response_model.usage.prompt_tokens,
+                    output_tokens=response_model.usage.completion_tokens,
+                    cost_inr=float(cost_inr),
+                    latency_ms=total_ms,
+                    gateway_overhead_ms=gateway_overhead_ms,
+                    status_code=200,
+                    fallback_used=fallback_used,
+                    fallback_reason=fallback_reason,
+                    prompt_summary=prompt_summary,
+                    response_summary=response_text,
+                    timeline_json=timeline,
+                )
+                await publish_trace_event(self._redis, trace_event)
+
+                headers = {
+                    "X-Tomato-Trace-Id": trace_id,
+                    "X-Tomato-Provider": candidate.provider_name,
+                    "X-Tomato-Model": resolved_model,
+                    "X-Tomato-Cache": "BYPASS" if payload.tools else "MISS",
+                    "X-Tomato-Fallback": "true" if fallback_used else "false",
+                    "X-Tomato-Gateway-Overhead-Ms": str(gateway_overhead_ms),
+                }
+
+                return GatewayResult(
+                    response=response_model,
+                    trace_id=trace_id,
+                    provider=candidate.provider_name,
+                    model=resolved_model,
+                    cost_inr=cost_inr,
+                    latency_ms=total_ms,
+                    gateway_overhead_ms=gateway_overhead_ms,
+                    headers=headers,
+                )
+
+            # Candidate failed
+            if attempt_err is not None:
+                await self._cb.record_failure(candidate.provider_name)
+                last_error = attempt_err
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = (
+                        f"upstream_error:{candidate.provider_name}:{attempt_err.status_code}"
+                    )
+
+        # All candidates failed or skipped
+        total_ms = int((time.perf_counter() - req_start) * 1000)
+        err_detail = last_error.detail if last_error else "All providers unavailable"
+        failed_provider = last_error.provider if last_error else "none"
+        await self._emit_error_trace(
+            trace_id=trace_id,
+            team_ctx=team_ctx,
+            requested_model=payload.model,
+            resolved_model=candidates[0].model_name,
+            provider=failed_provider,
+            status_code=503,
+            error_code="provider_unavailable",
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            prompt_summary=prompt_summary,
+            response_summary=err_detail,
+            latency_ms=total_ms,
+            timeline=timeline,
         )
+        raise GatewayError(
+            status_code=503,
+            message=f"All upstream providers failed: {err_detail}",
+            error_type="upstream_error",
+            code="provider_unavailable",
+        )
+
+    async def _call_with_single_retry(
+        self,
+        *,
+        candidate: RouteCandidate,
+        normalized_req: NormalizedChatRequest,
+        timeline: list[dict[str, Any]],
+    ) -> tuple[NormalizedChatResponse | None, int, ProviderCallError | None]:
+        total_upstream_ms = 0
+        last_err: ProviderCallError | None = None
+
+        for attempt in range(2):
+            call_start = time.perf_counter()
+            try:
+                resp = await candidate.adapter.chat_completion(
+                    normalized_req,
+                    timeout_sec=self._settings.PROVIDER_READ_TIMEOUT_SEC,
+                )
+                call_ms = int((time.perf_counter() - call_start) * 1000)
+                total_upstream_ms += call_ms
+                timeline.append(
+                    {
+                        "stage": "provider_call",
+                        "provider": candidate.provider_name,
+                        "model": candidate.model_name,
+                        "attempt": attempt + 1,
+                        "duration_ms": call_ms,
+                    }
+                )
+                return resp, total_upstream_ms, None
+            except ProviderCallError as exc:
+                call_ms = int((time.perf_counter() - call_start) * 1000)
+                total_upstream_ms += call_ms
+                last_err = exc
+                timeline.append(
+                    {
+                        "stage": "provider_call",
+                        "provider": candidate.provider_name,
+                        "model": candidate.model_name,
+                        "attempt": attempt + 1,
+                        "duration_ms": call_ms,
+                        "error": exc.detail,
+                        "status_code": exc.status_code,
+                    }
+                )
+                if attempt == 0 and exc.retryable:
+                    backoff = self._jittered_backoff_sec()
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
+                    continue
+                break
+
+        return None, total_upstream_ms, last_err
+
+    async def _execute_streaming_with_fallback(
+        self,
+        *,
+        req_start: float,
+        trace_id: str,
+        team_ctx: AuthenticatedTeam,
+        payload: ChatCompletionRequest,
+        prompt_summary: str,
+        candidates: list[RouteCandidate],
+        chaos_provider: str | None,
+        timeline: list[dict[str, Any]],
+    ) -> GatewayStreamResult:
+        fallback_used = False
+        fallback_reason: str | None = None
+        last_error: ProviderCallError | None = None
+
+        for idx, candidate in enumerate(candidates):
+            if chaos_provider == candidate.provider_name:
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = f"chaos_header:fail-provider={candidate.provider_name}"
+                last_error = ProviderCallError(
+                    status_code=503,
+                    detail=f"Simulated chaos failure for provider '{candidate.provider_name}'",
+                    provider=candidate.provider_name,
+                    retryable=True,
+                )
+                timeline.append(
+                    {
+                        "stage": "chaos_skip",
+                        "provider": candidate.provider_name,
+                        "model": candidate.model_name,
+                    }
+                )
+                continue
+
+            allowed, cb_state = await self._cb.allow_request(candidate.provider_name)
+            if not allowed:
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = f"circuit_open:{candidate.provider_name}"
+                last_error = ProviderCallError(
+                    status_code=503,
+                    detail=f"Circuit breaker {cb_state} for provider '{candidate.provider_name}'",
+                    provider=candidate.provider_name,
+                    retryable=True,
+                )
+                timeline.append(
+                    {
+                        "stage": "circuit_breaker_skip",
+                        "provider": candidate.provider_name,
+                        "state": cb_state,
+                    }
+                )
+                continue
+
+            if idx > 0 and not fallback_used:
+                fallback_used = True
+
+            normalized_req = self._build_normalized_request(payload, candidate.model_name)
+            stream_iter, first_chunk, first_chunk_ms, attempt_err = (
+                await self._open_stream_first_chunk(
+                    candidate=candidate,
+                    normalized_req=normalized_req,
+                    timeline=timeline,
+                )
+            )
+
+            if stream_iter is not None and first_chunk is not None:
+                resolved_model = first_chunk.model or candidate.model_name
+                gateway_overhead_ms = max(
+                    0, int((time.perf_counter() - req_start) * 1000) - first_chunk_ms
+                )
+                headers = {
+                    "X-Tomato-Trace-Id": trace_id,
+                    "X-Tomato-Provider": candidate.provider_name,
+                    "X-Tomato-Model": resolved_model,
+                    "X-Tomato-Cache": "BYPASS",
+                    "X-Tomato-Fallback": "true" if fallback_used else "false",
+                    "X-Tomato-Gateway-Overhead-Ms": str(gateway_overhead_ms),
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                }
+
+                sse_gen = self._stream_and_finalize(
+                    req_start=req_start,
+                    stream_start=time.perf_counter() - (first_chunk_ms / 1000.0),
+                    gateway_overhead_ms=gateway_overhead_ms,
+                    trace_id=trace_id,
+                    team_ctx=team_ctx,
+                    payload=payload,
+                    prompt_summary=prompt_summary,
+                    candidate=candidate,
+                    resolved_model=resolved_model,
+                    first_chunk=first_chunk,
+                    stream_iter=stream_iter,
+                    fallback_used=fallback_used,
+                    fallback_reason=fallback_reason,
+                    timeline=timeline,
+                )
+
+                return GatewayStreamResult(
+                    stream=sse_gen,
+                    trace_id=trace_id,
+                    provider=candidate.provider_name,
+                    model=resolved_model,
+                    headers=headers,
+                )
+
+            if attempt_err is not None:
+                await self._cb.record_failure(candidate.provider_name)
+                last_error = attempt_err
+                if idx == 0:
+                    fallback_used = True
+                    fallback_reason = (
+                        f"upstream_error:{candidate.provider_name}:{attempt_err.status_code}"
+                    )
 
         total_ms = int((time.perf_counter() - req_start) * 1000)
-        gateway_overhead_ms = max(0, total_ms - upstream_ms)
-        response_text = (
-            response_model.choices[0].message.content or ""
-            if response_model.choices
-            else ""
-        )
-
-        trace_event = build_trace_event(
+        err_detail = last_error.detail if last_error else "All providers unavailable"
+        failed_provider = last_error.provider if last_error else "none"
+        await self._emit_error_trace(
             trace_id=trace_id,
-            team_id=team_ctx.team_id,
-            api_key_id=team_ctx.api_key_id,
+            team_ctx=team_ctx,
             requested_model=payload.model,
-            resolved_model=target.model_name,
-            provider=target.provider_name,
-            routing_policy=team_ctx.routing_policy,
-            input_tokens=response_model.usage.prompt_tokens,
-            output_tokens=response_model.usage.completion_tokens,
-            cost_inr=float(cost_inr),
+            resolved_model=candidates[0].model_name,
+            provider=failed_provider,
+            status_code=503,
+            error_code="provider_unavailable",
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            prompt_summary=prompt_summary,
+            response_summary=err_detail,
             latency_ms=total_ms,
-            gateway_overhead_ms=gateway_overhead_ms,
-            status_code=200,
-            prompt_summary=_summarize_messages(payload.messages),
-            response_summary=response_text,
-            timeline_json=timeline,
+            timeline=timeline,
         )
-        await publish_trace_event(self._redis, trace_event)
-
-        headers = {
-            "X-Tomato-Trace-Id": trace_id,
-            "X-Tomato-Provider": target.provider_name,
-            "X-Tomato-Model": target.model_name,
-            "X-Tomato-Cache": "MISS",
-            "X-Tomato-Fallback": "false",
-            "X-Tomato-Gateway-Overhead-Ms": str(gateway_overhead_ms),
-        }
-
-        return GatewayResult(
-            response=response_model,
-            trace_id=trace_id,
-            provider=target.provider_name,
-            model=target.model_name,
-            cost_inr=cost_inr,
-            latency_ms=total_ms,
-            gateway_overhead_ms=gateway_overhead_ms,
-            headers=headers,
+        raise GatewayError(
+            status_code=503,
+            message=f"All upstream providers failed: {err_detail}",
+            error_type="upstream_error",
+            code="provider_unavailable",
         )
+
+    async def _open_stream_first_chunk(
+        self,
+        *,
+        candidate: RouteCandidate,
+        normalized_req: NormalizedChatRequest,
+        timeline: list[dict[str, Any]],
+    ) -> tuple[
+        AsyncIterator[NormalizedStreamChunk] | None,
+        NormalizedStreamChunk | None,
+        int,
+        ProviderCallError | None,
+    ]:
+        """Buffer the first SSE chunk before committing HTTP 200 so pre-first-byte errors fall back."""
+        last_err: ProviderCallError | None = None
+
+        for attempt in range(2):
+            call_start = time.perf_counter()
+            stream_iter = candidate.adapter.chat_completion_stream(
+                normalized_req,
+                timeout_sec=self._settings.PROVIDER_STREAM_TIMEOUT_SEC,
+            )
+            try:
+                first_chunk = await anext(stream_iter)
+                first_ms = int((time.perf_counter() - call_start) * 1000)
+                timeline.append(
+                    {
+                        "stage": "provider_stream_open",
+                        "provider": candidate.provider_name,
+                        "model": candidate.model_name,
+                        "attempt": attempt + 1,
+                        "duration_ms": first_ms,
+                    }
+                )
+                return stream_iter, first_chunk, first_ms, None
+            except StopAsyncIteration:
+                await self._close_async_iter(stream_iter)
+                call_ms = int((time.perf_counter() - call_start) * 1000)
+                last_err = ProviderCallError(
+                    status_code=502,
+                    detail=f"Provider '{candidate.provider_name}' returned an empty stream",
+                    provider=candidate.provider_name,
+                    retryable=True,
+                )
+                timeline.append(
+                    {
+                        "stage": "provider_stream_open",
+                        "provider": candidate.provider_name,
+                        "attempt": attempt + 1,
+                        "duration_ms": call_ms,
+                        "error": last_err.detail,
+                    }
+                )
+            except ProviderCallError as exc:
+                await self._close_async_iter(stream_iter)
+                call_ms = int((time.perf_counter() - call_start) * 1000)
+                last_err = exc
+                timeline.append(
+                    {
+                        "stage": "provider_stream_open",
+                        "provider": candidate.provider_name,
+                        "attempt": attempt + 1,
+                        "duration_ms": call_ms,
+                        "error": exc.detail,
+                        "status_code": exc.status_code,
+                    }
+                )
+                if attempt == 0 and exc.retryable:
+                    backoff = self._jittered_backoff_sec()
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
+                    continue
+                break
+
+            if attempt == 0 and last_err and last_err.retryable:
+                backoff = self._jittered_backoff_sec()
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+                continue
+            break
+
+        return None, None, 0, last_err
+
+    @staticmethod
+    async def _close_async_iter(stream_iter: AsyncIterator[NormalizedStreamChunk]) -> None:
+        aclose = getattr(stream_iter, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+    async def _stream_and_finalize(
+        self,
+        *,
+        req_start: float,
+        stream_start: float,
+        gateway_overhead_ms: int,
+        trace_id: str,
+        team_ctx: AuthenticatedTeam,
+        payload: ChatCompletionRequest,
+        prompt_summary: str,
+        candidate: RouteCandidate,
+        resolved_model: str,
+        first_chunk: NormalizedStreamChunk,
+        stream_iter: AsyncIterator[NormalizedStreamChunk],
+        fallback_used: bool,
+        fallback_reason: str | None,
+        timeline: list[dict[str, Any]],
+    ) -> AsyncIterator[str]:
+        collected_text: list[str] = []
+        collected_tool_names: list[str] = []
+        latest_usage: NormalizedUsage | None = first_chunk.usage
+        stream_failed = False
+        stream_error_detail: str | None = None
+
+        def _capture_chunk(chunk: NormalizedStreamChunk) -> None:
+            nonlocal latest_usage, resolved_model
+            if chunk.model:
+                resolved_model = chunk.model
+            if chunk.usage is not None:
+                latest_usage = chunk.usage
+            for choice in chunk.choices:
+                if choice.delta.content:
+                    collected_text.append(choice.delta.content)
+                if choice.delta.tool_calls:
+                    for tc in choice.delta.tool_calls:
+                        fn_name = (tc.get("function") or {}).get("name")
+                        if fn_name:
+                            collected_tool_names.append(str(fn_name))
+
+        try:
+            _capture_chunk(first_chunk)
+            yield f"data: {json.dumps(first_chunk.to_openai_dict())}\n\n"
+
+            async for chunk in stream_iter:
+                _capture_chunk(chunk)
+                yield f"data: {json.dumps(chunk.to_openai_dict())}\n\n"
+
+            yield "data: [DONE]\n\n"
+        except ProviderCallError as exc:
+            stream_failed = True
+            stream_error_detail = exc.detail
+            logger.warning(
+                "Mid-stream provider failure on %s: %s", candidate.provider_name, exc.detail
+            )
+            await self._cb.record_failure(candidate.provider_name)
+        except Exception as exc:
+            stream_failed = True
+            stream_error_detail = str(exc)
+            logger.warning(
+                "Unexpected mid-stream error on %s: %s", candidate.provider_name, exc
+            )
+        finally:
+            await self._close_async_iter(stream_iter)
+
+            total_ms = int((time.perf_counter() - req_start) * 1000)
+            upstream_ms = max(1, int((time.perf_counter() - stream_start) * 1000))
+            response_text = "".join(collected_text)
+            if not response_text and collected_tool_names:
+                response_text = f"[tool_calls: {', '.join(collected_tool_names)}]"
+
+            if latest_usage is not None and latest_usage.total_tokens > 0:
+                prompt_tokens = latest_usage.prompt_tokens
+                completion_tokens = latest_usage.completion_tokens
+                total_tokens = latest_usage.total_tokens
+            else:
+                prompt_tokens = _estimate_prompt_tokens(payload.messages)
+                completion_tokens = max(1, len(response_text) // 4) if response_text else 0
+                total_tokens = prompt_tokens + completion_tokens
+
+            cost_inr = calculate_cost_inr(
+                model=resolved_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                usd_to_inr_rate=self._settings.USD_TO_INR_RATE,
+            )
+
+            if not stream_failed:
+                await self._cb.record_success(candidate.provider_name)
+                await record_provider_latency(
+                    self._redis, candidate.provider_name, float(upstream_ms)
+                )
+
+            await record_usage_and_spend(
+                redis_client=self._redis,
+                session_factory=self._session_factory,
+                team_id=team_ctx.team_id,
+                api_key_id=team_ctx.api_key_id,
+                cost_inr=cost_inr,
+                total_tokens=total_tokens,
+                sync_postgres=not self._settings.ASYNC_USAGE_WORKER_ENABLED,
+            )
+
+            trace_event = build_trace_event(
+                trace_id=trace_id,
+                team_id=team_ctx.team_id,
+                api_key_id=team_ctx.api_key_id,
+                requested_model=payload.model,
+                resolved_model=resolved_model,
+                provider=candidate.provider_name,
+                routing_policy=team_ctx.routing_policy,
+                input_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+                cost_inr=float(cost_inr),
+                latency_ms=total_ms,
+                gateway_overhead_ms=gateway_overhead_ms,
+                status_code=502 if stream_failed else 200,
+                error_code="stream_interrupted" if stream_failed else None,
+                fallback_used=fallback_used,
+                fallback_reason=fallback_reason,
+                prompt_summary=prompt_summary,
+                response_summary=stream_error_detail if stream_failed else response_text,
+                timeline_json=timeline,
+            )
+            await publish_trace_event(self._redis, trace_event)
+
+    @staticmethod
+    def _extract_response_summary(response_model: ChatCompletionResponse) -> str:
+        if not response_model.choices:
+            return ""
+        msg = response_model.choices[0].message
+        if msg.content:
+            return msg.content
+        if msg.tool_calls:
+            names = [
+                str((tc.get("function") or {}).get("name", "unknown"))
+                for tc in msg.tool_calls
+            ]
+            return f"[tool_calls: {', '.join(names)}]"
+        return ""
 
     async def _emit_error_trace(
         self,
@@ -323,6 +960,8 @@ class GatewayService:
         response_summary: str,
         latency_ms: int,
         timeline: list[dict[str, Any]],
+        fallback_used: bool = False,
+        fallback_reason: str | None = None,
     ) -> None:
         event = build_trace_event(
             trace_id=trace_id,
@@ -339,6 +978,8 @@ class GatewayService:
             gateway_overhead_ms=latency_ms,
             status_code=status_code,
             error_code=error_code,
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
             prompt_summary=prompt_summary,
             response_summary=response_summary,
             timeline_json=timeline,

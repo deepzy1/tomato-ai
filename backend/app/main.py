@@ -24,16 +24,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     engine, session_factory = create_engine_and_sessionmaker(settings)
     redis_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0))
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(
+            settings.PROVIDER_READ_TIMEOUT_SEC,
+            connect=settings.PROVIDER_CONNECT_TIMEOUT_SEC,
+        )
+    )
     provider_registry = ProviderRegistry(
         {
             "openai": OpenAIAdapter(
                 http_client=http_client,
                 api_key=settings.OPENAI_API_KEY,
+                connect_timeout_sec=settings.PROVIDER_CONNECT_TIMEOUT_SEC,
             ),
             "gemini": GeminiAdapter(
                 http_client=http_client,
                 api_key=settings.GEMINI_API_KEY,
+                connect_timeout_sec=settings.PROVIDER_CONNECT_TIMEOUT_SEC,
             ),
         }
     )
