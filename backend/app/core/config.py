@@ -33,6 +33,9 @@ class Settings(BaseSettings):
 
     ENABLE_EVAL_TEST_HOOKS: bool = False
     USD_TO_INR_RATE: float = 85.0
+    CORS_ORIGINS: str = "*"
+    AGENT_GATEWAY_URL: str | None = None
+    AGENT_API_KEY: str | None = None
 
     # Gateway resilience & reliability settings (Session 3)
     PROVIDER_CONNECT_TIMEOUT_SEC: float = 3.0

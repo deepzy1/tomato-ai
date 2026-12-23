@@ -4,9 +4,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 import httpx
 import redis.asyncio as aioredis
 
+from app.api.admin import router as admin_router
+from app.api.agent import router as agent_router
 from app.api.eval_hooks import router as eval_hooks_router
 from app.api.gateway import router as gateway_router
 from app.api.health import router as health_router
@@ -84,10 +87,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings
+    raw_origins = [
+        origin.strip()
+        for origin in resolved_settings.CORS_ORIGINS.split(",")
+        if origin.strip()
+    ]
+    allow_all = "*" in raw_origins or not raw_origins
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"] if allow_all else raw_origins,
+        allow_credentials=not allow_all,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=[
+            "X-Tomato-Trace-Id",
+            "X-Tomato-Provider",
+            "X-Tomato-Model",
+            "X-Tomato-Cache",
+            "X-Tomato-Fallback",
+            "X-Tomato-Gateway-Overhead-Ms",
+            "Retry-After",
+        ],
+    )
     register_error_handlers(application)
     application.include_router(health_router)
     application.include_router(gateway_router)
     application.include_router(eval_hooks_router)
+    application.include_router(admin_router)
+    application.include_router(agent_router)
     return application
 
 
