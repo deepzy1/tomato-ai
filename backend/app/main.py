@@ -13,6 +13,7 @@ from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_error_handlers
 from app.db.session import create_engine_and_sessionmaker
+from app.gateway.cache import EmbeddingService, SemanticCacheService
 from app.providers.gemini_adapter import GeminiAdapter
 from app.providers.openai_adapter import OpenAIAdapter
 from app.providers.registry import ProviderRegistry
@@ -45,11 +46,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         }
     )
 
+    embedding_service = EmbeddingService(
+        provider=settings.EMBEDDING_PROVIDER,
+        http_client=http_client,
+        openai_api_key=settings.OPENAI_API_KEY,
+        gemini_api_key=settings.GEMINI_API_KEY,
+        timeout_sec=settings.EMBEDDING_TIMEOUT_SEC,
+    )
+    semantic_cache = SemanticCacheService(
+        session_factory=session_factory,
+        redis_client=redis_client,
+        embedder=embedding_service,
+    )
+
     app.state.db_engine = engine
     app.state.db_session_factory = session_factory
     app.state.redis = redis_client
     app.state.http_client = http_client
     app.state.provider_registry = provider_registry
+    app.state.embedding_service = embedding_service
+    app.state.semantic_cache = semantic_cache
 
     try:
         yield

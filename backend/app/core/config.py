@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     CB_FAILURE_WINDOW_SECONDS: int = 60
     ASYNC_USAGE_WORKER_ENABLED: bool = False
 
+    # AI Operations: Semantic Cache & Guardrails settings (Session 4)
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.92
+    SEMANTIC_CACHE_TTL_MINUTES: int = 30
+    EMBEDDING_PROVIDER: str = "local"  # "local" | "gemini" | "openai"
+    EMBEDDING_TIMEOUT_SEC: float = 0.25
+    JSON_REPAIR_MAX_RETRIES: int = 1
+
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 20
     DB_ECHO: bool = False

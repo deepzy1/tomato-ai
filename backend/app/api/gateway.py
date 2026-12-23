@@ -24,6 +24,8 @@ async def create_chat_completion(
     payload: ChatCompletionRequest,
     authorization: str | None = Header(default=None),
     x_tomato_chaos: str | None = Header(default=None, alias="X-Tomato-Chaos"),
+    x_tomato_cache: str | None = Header(default=None, alias="X-Tomato-Cache"),
+    cache_control: str | None = Header(default=None, alias="Cache-Control"),
     provider_registry: ProviderRegistry = Depends(get_provider_registry),
 ) -> Response:
     """OpenAI-compatible chat completions endpoint (non-streaming and SSE streaming)."""
@@ -32,11 +34,14 @@ async def create_chat_completion(
         redis_client=request.app.state.redis,
         session_factory=request.app.state.db_session_factory,
         provider_registry=provider_registry,
+        semantic_cache=getattr(request.app.state, "semantic_cache", None),
+        http_client=getattr(request.app.state, "http_client", None),
     )
     result = await service.handle_chat_completion(
         authorization=authorization,
         payload=payload,
         chaos_header=x_tomato_chaos,
+        cache_header=x_tomato_cache or cache_control,
     )
     if isinstance(result, GatewayStreamResult):
         return StreamingResponse(

@@ -6,6 +6,8 @@ import logging
 from typing import Any
 from uuid import uuid4
 
+from app.gateway.guardrails import redact_text
+
 logger = logging.getLogger(__name__)
 
 TRACE_STREAM_KEY = "tomato:traces"
@@ -38,9 +40,20 @@ def build_trace_event(
     cache_hit: bool = False,
     fallback_used: bool = False,
     fallback_reason: str | None = None,
+    pii_redacted: bool = False,
+    redacted_types: list[str] | None = None,
+    usage_reconciled: bool = True,
     timeline_json: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Construct a structured trace payload compatible with the `traces` table."""
+    safe_prompt = redact_text(prompt_summary)
+    safe_response = redact_text(response_summary)
+    merged_types = list(redacted_types or [])
+    for label in (*safe_prompt.redacted_types, *safe_response.redacted_types):
+        if label not in merged_types:
+            merged_types.append(label)
+    any_redacted = pii_redacted or safe_prompt.pii_redacted or safe_response.pii_redacted
+
     return {
         "id": trace_id,
         "team_id": team_id,
@@ -60,11 +73,12 @@ def build_trace_event(
         "fallback_reason": fallback_reason,
         "status_code": status_code,
         "error_code": error_code,
-        "pii_redacted": False,
-        "redacted_types": [],
-        "prompt_redacted": prompt_summary[:500],
-        "response_redacted": response_summary[:500],
+        "pii_redacted": any_redacted,
+        "redacted_types": merged_types,
+        "prompt_redacted": safe_prompt.text[:500],
+        "response_redacted": safe_response.text[:500],
         "timeline_json": timeline_json or [],
+        "usage_reconciled": usage_reconciled,
         "is_demo_seed": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

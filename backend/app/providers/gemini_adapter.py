@@ -258,6 +258,14 @@ class GeminiAdapter(BaseLLMProvider):
             gen_config["stopSequences"] = (
                 [request.stop] if isinstance(request.stop, str) else list(request.stop)
             )
+        if request.response_format is not None and isinstance(request.response_format, dict):
+            fmt_type = str(request.response_format.get("type") or "").strip().lower()
+            if fmt_type in ("json_object", "json_schema"):
+                gen_config["responseMimeType"] = "application/json"
+                if fmt_type == "json_schema":
+                    schema_obj = (request.response_format.get("json_schema") or {}).get("schema")
+                    if isinstance(schema_obj, dict):
+                        gen_config["responseSchema"] = _sanitize_schema(schema_obj)
         if gen_config:
             payload["generationConfig"] = gen_config
 
