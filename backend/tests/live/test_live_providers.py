@@ -577,7 +577,7 @@ async def test_live_openrouter_free() -> None:
             NormalizedChatRequest(
                 model="openrouter/free",
                 messages=[NormalizedMessage(role="user", content="Reply with one word: pong")],
-                max_tokens=16,
+                max_tokens=256,
                 temperature=0.0,
             )
         )
