@@ -3,10 +3,44 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 _ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
 _BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
+_POSTGRES_PREFIXES = ("postgres+", "postgresql+")
+_UNSUPPORTED_ASYNCPG_PARAMS = ("channel_binding", "pgbouncer")
+
+
+def normalize_database_url(url: str) -> str:
+    """Normalize PostgreSQL URLs to use the asyncpg driver and compatible query params."""
+    cleaned = url.strip()
+    if not cleaned:
+        return cleaned
+
+    try:
+        parsed = make_url(cleaned)
+    except ArgumentError:
+        return cleaned
+
+    drivername = parsed.drivername
+    is_postgres = drivername in ("postgres", "postgresql") or drivername.startswith(
+        _POSTGRES_PREFIXES
+    )
+    if not is_postgres:
+        return cleaned
+
+    query = dict(parsed.query)
+    if "sslmode" in query:
+        sslmode = query.pop("sslmode")
+        query.setdefault("ssl", sslmode)
+    for param in _UNSUPPORTED_ASYNCPG_PARAMS:
+        query.pop(param, None)
+
+    normalized = parsed.set(drivername="postgresql+asyncpg", query=query)
+    return normalized.render_as_string(hide_password=False)
 
 
 class Settings(BaseSettings):
@@ -59,6 +93,13 @@ class Settings(BaseSettings):
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 20
     DB_ECHO: bool = False
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_database_url(value)
+        return value
 
 
 @lru_cache

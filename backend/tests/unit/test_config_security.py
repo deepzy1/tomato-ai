@@ -3,9 +3,12 @@
 import hashlib
 import json
 
-from app.core.config import Settings
+import pytest
+
+from app.core.config import Settings, normalize_database_url
 from app.core.errors import GatewayError, openai_error_payload, openai_error_response
 from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key, mask_api_key
+from app.db.session import create_engine_and_sessionmaker
 
 
 def test_generate_api_key_format_and_uniqueness() -> None:
@@ -92,3 +95,63 @@ def test_openai_error_formatting() -> None:
     )
     assert err.status_code == 400
     assert err.code == "blocked_topic"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            "postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai",
+            "postgresql+asyncpg://tomato:tomato_dev_password@postgres:5432/tomato_ai",
+        ),
+        (
+            "postgresql://user:pass@dpg-abc-a.oregon-postgres.render.com/tomato_ai",
+            "postgresql+asyncpg://user:pass@dpg-abc-a.oregon-postgres.render.com/tomato_ai",
+        ),
+        (
+            "  postgres://user:p%40ss@dpg-abc-a:5432/tomato_ai  ",
+            "postgresql+asyncpg://user:p%40ss@dpg-abc-a:5432/tomato_ai",
+        ),
+        (
+            "postgresql+psycopg://user:pass@host:5432/tomato_ai",
+            "postgresql+asyncpg://user:pass@host:5432/tomato_ai",
+        ),
+        (
+            "postgresql+psycopg2://user:pass@host:5432/tomato_ai",
+            "postgresql+asyncpg://user:pass@host:5432/tomato_ai",
+        ),
+        (
+            "postgresql://user:pass@host:5432/tomato_ai?sslmode=require&channel_binding=require&application_name=tomato",
+            "postgresql+asyncpg://user:pass@host:5432/tomato_ai?application_name=tomato&ssl=require",
+        ),
+        (
+            "postgresql+asyncpg://user:pass@host:6543/postgres?sslmode=require&pgbouncer=true",
+            "postgresql+asyncpg://user:pass@host:6543/postgres?ssl=require",
+        ),
+        (
+            "sqlite+aiosqlite:///./test.db",
+            "sqlite+aiosqlite:///./test.db",
+        ),
+    ],
+)
+def test_normalize_database_url_formats(raw_url: str, expected_url: str) -> None:
+    assert normalize_database_url(raw_url) == expected_url
+
+
+async def test_settings_and_engine_use_asyncpg_for_render_database_url(monkeypatch) -> None:
+    render_url = (
+        "postgres://render_user:s3cr3t@dpg-12345-a.oregon-postgres.render.com/tomato_ai?sslmode=require"
+    )
+    monkeypatch.setenv("DATABASE_URL", render_url)
+
+    cfg = Settings(_env_file=None)
+    assert cfg.DATABASE_URL == (
+        "postgresql+asyncpg://render_user:s3cr3t@dpg-12345-a.oregon-postgres.render.com/tomato_ai?ssl=require"
+    )
+
+    engine, _ = create_engine_and_sessionmaker(cfg)
+    try:
+        assert engine.dialect.name == "postgresql"
+        assert engine.dialect.driver == "asyncpg"
+    finally:
+        await engine.dispose()

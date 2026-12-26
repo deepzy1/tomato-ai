@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, normalize_database_url
 
 
 def create_engine_and_sessionmaker(
@@ -18,7 +18,7 @@ def create_engine_and_sessionmaker(
     """Create a configured AsyncEngine and async_sessionmaker."""
     cfg = settings or get_settings()
     engine = create_async_engine(
-        cfg.DATABASE_URL,
+        normalize_database_url(cfg.DATABASE_URL),
         echo=cfg.DB_ECHO,
         pool_size=cfg.DB_POOL_SIZE,
         max_overflow=cfg.DB_MAX_OVERFLOW,
