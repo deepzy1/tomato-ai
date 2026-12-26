@@ -30,6 +30,35 @@ async def test_health_endpoint_ok(client: AsyncClient) -> None:
     }
 
 
+async def test_dashboard_and_docs_served_with_api_routes(client: AsyncClient) -> None:
+    root_get = await client.get("/")
+    assert root_get.status_code == 200
+    assert '<div id="root"></div>' in root_get.text
+
+    root_head = await client.head("/")
+    assert root_head.status_code == 200
+
+    favicon = await client.get("/favicon.svg")
+    assert favicon.status_code == 200
+
+    docs = await client.get("/docs")
+    assert docs.status_code == 200
+    assert "Swagger UI" in docs.text
+
+    openapi = await client.get("/openapi.json")
+    assert openapi.status_code == 200
+    assert "/" not in openapi.json().get("paths", {})
+
+    admin_health = await client.get("/api/admin/health")
+    assert admin_health.status_code == 200
+
+    gateway_unauth = await client.post(
+        "/v1/chat/completions",
+        json={"model": "auto", "messages": [{"role": "user", "content": "ping"}]},
+    )
+    assert gateway_unauth.status_code == 401
+
+
 async def test_health_endpoint_degraded_when_redis_fails(settings: Settings) -> None:
     class BrokenRedis:
         async def ping(self) -> bool:

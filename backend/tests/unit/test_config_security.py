@@ -3,15 +3,18 @@
 import hashlib
 import json
 import logging
+import re
 from types import SimpleNamespace
 
+from httpx import ASGITransport, AsyncClient
 import pytest
 
-from app.api.health import health_check, root
+from app.api.health import health_check
 from app.core.config import Settings, normalize_database_url
 from app.core.errors import GatewayError, openai_error_payload, openai_error_response
 from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key, mask_api_key
 from app.db.session import create_engine_and_sessionmaker
+from app.main import STATIC_DIR, create_app
 
 
 def test_generate_api_key_format_and_uniqueness() -> None:
@@ -200,20 +203,42 @@ async def test_health_check_logs_postgres_exception_on_failure(caplog) -> None:
     assert "PostgreSQL health check failed (ConnectionRefusedError)" in caplog.text
 
 
-async def test_root_endpoint_returns_service_metadata() -> None:
-    fake_request = SimpleNamespace(
-        app=SimpleNamespace(
-            state=SimpleNamespace(settings=Settings(_env_file=None))
-        )
-    )
+async def test_frontend_dashboard_assets_and_docs_served() -> None:
+    assert (STATIC_DIR / "index.html").is_file()
+    app = create_app(Settings(_env_file=None))
+    transport = ASGITransport(app=app)
 
-    resp = await root(fake_request)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        root_resp = await ac.get("/")
+        assert root_resp.status_code == 200
+        assert '<div id="root"></div>' in root_resp.text
+        assert "Tomato AI" in root_resp.text
 
-    assert resp.status_code == 200
-    assert json.loads(resp.body) == {
-        "service": "Tomato AI LLM Gateway Platform",
-        "status": "ok",
-        "version": "0.1.0",
-        "docs": "/docs",
-        "health": "/health",
-    }
+        head_resp = await ac.head("/")
+        assert head_resp.status_code == 200
+
+        favicon_resp = await ac.get("/favicon.svg")
+        assert favicon_resp.status_code == 200
+        assert "image/svg+xml" in favicon_resp.headers.get("content-type", "")
+
+        asset_paths = re.findall(r'(?:src|href)="(/assets/[^"]+)"', root_resp.text)
+        assert len(asset_paths) >= 2
+        for asset_path in asset_paths:
+            asset_resp = await ac.get(asset_path)
+            assert asset_resp.status_code == 200
+            if asset_path.endswith(".js"):
+                assert "/api/admin/health" in asset_resp.text
+                assert "/v1/chat/completions" in asset_resp.text
+                assert "localhost" not in asset_resp.text
+                assert "127.0.0.1" not in asset_resp.text
+
+        docs_resp = await ac.get("/docs")
+        assert docs_resp.status_code == 200
+        assert "Swagger UI" in docs_resp.text
+
+        openapi_resp = await ac.get("/openapi.json")
+        assert openapi_resp.status_code == 200
+        paths = openapi_resp.json().get("paths", {})
+        assert "/health" in paths
+        assert "/v1/chat/completions" in paths
+        assert "/api/admin/health" in paths

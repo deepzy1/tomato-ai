@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 
+
+/test_tass.py
 # Python
 __pycache__/
 *.py[cod]

@@ -2,9 +2,12 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import httpx
 import redis.asyncio as aioredis
 
@@ -122,7 +125,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(eval_hooks_router)
     application.include_router(admin_router)
     application.include_router(agent_router)
+    _mount_frontend_static(application)
     return application
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _mount_frontend_static(application: FastAPI) -> None:
+    """Serve the built React + Vite dashboard and assets on the same FastAPI origin."""
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        application.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    favicon_path = STATIC_DIR / "favicon.svg"
+    if favicon_path.is_file():
+
+        @application.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+        async def frontend_favicon() -> FileResponse:
+            return FileResponse(favicon_path, media_type="image/svg+xml")
+
+    index_path = STATIC_DIR / "index.html"
+    if index_path.is_file():
+
+        @application.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        async def frontend_index() -> FileResponse:
+            return FileResponse(index_path, media_type="text/html")
 
 
 app = create_app()
