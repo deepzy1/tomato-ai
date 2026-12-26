@@ -1,6 +1,5 @@
 # Tomato AI — Enterprise LLM Gateway Platform
 
-
 An OpenAI-compatible multi-provider LLM gateway (`openai`, `gemini`) with intelligent policy routing, Redis-backed circuit breakers, `X-Tomato-Chaos` fallback testing, per-team INR/token budgets and RPM limits, team-isolated `pgvector` semantic caching, PII & topic guardrails, JSON-schema auto-repair, versioned prompt registry & 2×2 evaluation runner, non-blocking Redis Streams observability, a live Refund Resolution Agent, and a React Admin Control Plane.
 
 ---
