@@ -150,14 +150,20 @@ async def resolve_route_candidates(
 
     if is_explicit and explicit_provider is not None:
         primary_adapter = registry.get(explicit_provider)
-        if primary_adapter is not None:
-            candidates.append(
-                RouteCandidate(
-                    provider_name=explicit_provider,
-                    model_name=model_name,
-                    adapter=primary_adapter,
-                )
+        if primary_adapter is None:
+            return candidates
+
+        candidates.append(
+            RouteCandidate(
+                provider_name=explicit_provider,
+                model_name=model_name,
+                adapter=primary_adapter,
             )
+        )
+        # Never silently route an unconfigured explicit provider to an unrelated provider.
+        if not primary_adapter.is_configured:
+            return candidates
+
         fb_pair = _EXPLICIT_FALLBACK_MODEL.get(model_name.lower())
         if fb_pair is None:
             fb_provider = "gemini" if explicit_provider == "openai" else "openai"
@@ -166,7 +172,7 @@ async def resolve_route_candidates(
             fb_provider, fb_model = fb_pair
 
         fb_adapter = registry.get(fb_provider)
-        if fb_adapter is not None and fb_provider != explicit_provider:
+        if fb_adapter is not None and fb_provider != explicit_provider and fb_adapter.is_configured:
             candidates.append(
                 RouteCandidate(
                     provider_name=fb_provider,
@@ -179,7 +185,7 @@ async def resolve_route_candidates(
                 if extra_provider in (explicit_provider, fb_provider):
                     continue
                 extra_adapter = registry.get(extra_provider)
-                if extra_adapter is not None:
+                if extra_adapter is not None and extra_adapter.is_configured:
                     candidates.append(
                         RouteCandidate(
                             provider_name=extra_provider,
@@ -192,7 +198,13 @@ async def resolve_route_candidates(
         return candidates
 
     policy = (routing_policy or "CHEAPEST").strip().upper()
-    registered = registry.provider_names
+    configured_providers = [
+        p
+        for p in registry.provider_names
+        if (adapter := registry.get(p)) is not None and adapter.is_configured
+    ]
+    if not configured_providers:
+        return candidates
 
     if policy == "BEST_QUALITY":
         ordered_pairs = [
@@ -200,10 +212,11 @@ async def resolve_route_candidates(
             ("gemini", _PROVIDER_FLAGSHIP_MODEL["gemini"]),
             ("openrouter", _PROVIDER_STANDARD_MODEL["openrouter"]),
         ]
+        ordered_pairs = [(p, m) for p, m in ordered_pairs if p in configured_providers]
     elif policy == "FASTEST":
-        latencies = await get_provider_latencies(redis_client, registered)
+        latencies = await get_provider_latencies(redis_client, configured_providers)
         ordered_providers = sorted(
-            registered,
+            configured_providers,
             key=lambda p: (
                 latencies.get(p, 1000.0),
                 _PROVIDER_BASELINE_LATENCY_MS.get(p, 1000.0),
@@ -225,7 +238,7 @@ async def resolve_route_candidates(
                     + MODEL_PRICING_CATALOG[_PROVIDER_STANDARD_MODEL[p]].output_inr_per_1k
                 ),
             )
-            for p in registered
+            for p in configured_providers
             if p in _PROVIDER_STANDARD_MODEL
         ]
         standard_candidates.sort(key=lambda item: (item[2], item[3]))
@@ -233,7 +246,7 @@ async def resolve_route_candidates(
 
     for provider_name, candidate_model in ordered_pairs:
         adapter = registry.get(provider_name)
-        if adapter is not None:
+        if adapter is not None and adapter.is_configured:
             candidates.append(
                 RouteCandidate(
                     provider_name=provider_name,

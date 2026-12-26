@@ -137,6 +137,11 @@ class GeminiAdapter(BaseLLMProvider):
         self._connect_timeout_sec = connect_timeout_sec
         self._thought_signatures: OrderedDict[str, str] = OrderedDict()
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when GEMINI_API_KEY is configured for this adapter."""
+        return bool(self._api_key)
+
     def _remember_thought_signature(self, call_id: str, sig: str | None) -> None:
         if not sig:
             return

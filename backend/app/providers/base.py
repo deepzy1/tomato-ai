@@ -222,6 +222,11 @@ class BaseLLMProvider(ABC):
 
     name: str
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when the adapter has upstream credentials configured."""
+        return True
+
     @abstractmethod
     async def chat_completion(
         self,

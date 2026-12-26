@@ -54,6 +54,11 @@ class OpenAIAdapter(BaseLLMProvider):
         self._base_url = base_url.rstrip("/")
         self._connect_timeout_sec = connect_timeout_sec
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when a non-empty API key is configured for this adapter."""
+        return bool(self._api_key)
+
     def _display_label(self) -> str:
         if self.name == "openrouter":
             return "OpenRouter"

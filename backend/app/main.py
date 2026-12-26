@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -23,6 +24,8 @@ from app.gateway.cache import EmbeddingService, SemanticCacheService
 from app.providers.gemini_adapter import GeminiAdapter
 from app.providers.openai_adapter import OpenAIAdapter
 from app.providers.registry import ProviderRegistry
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -79,6 +82,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.provider_registry = provider_registry
     app.state.embedding_service = embedding_service
     app.state.semantic_cache = semantic_cache
+
+    cred_status = {
+        pname: ("configured" if adapter.is_configured else "missing")
+        for pname in provider_registry.provider_names
+        if (adapter := provider_registry.get(pname)) is not None
+    }
+    if all(state == "missing" for state in cred_status.values()):
+        logger.warning(
+            "No LLM provider API keys are configured (%s). Set GEMINI_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY.",
+            ", ".join(f"{k}={v}" for k, v in cred_status.items()),
+        )
+    else:
+        logger.info(
+            "Provider credentials status: %s",
+            ", ".join(f"{k}={v}" for k, v in cred_status.items()),
+        )
 
     try:
         yield

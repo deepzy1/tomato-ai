@@ -951,6 +951,7 @@ async def admin_list_providers(request: Request) -> dict[str, Any]:
             {
                 "name": pname,
                 "display_name": display,
+                "env_var": f"{pname.upper()}_API_KEY",
                 "configured": configured,
                 "models": models,
                 "ewma_latency_ms": int(round(latencies.get(pname, 0.0))),
@@ -970,7 +971,13 @@ async def admin_list_providers(request: Request) -> dict[str, Any]:
             }
         )
 
-    return {"items": providers_out}
+    return {
+        "items": providers_out,
+        "diagnostics": {
+            "configured_providers": [p["name"] for p in providers_out if p["configured"]],
+            "unconfigured_providers": [p["name"] for p in providers_out if not p["configured"]],
+        },
+    }
 
 
 @router.post("/providers/{name}/circuit-breaker")
@@ -1661,22 +1668,34 @@ async def admin_list_audit_logs(
 async def admin_get_settings(request: Request) -> dict[str, Any]:
     """Return masked provider credential status and active runtime feature flags."""
     settings = request.app.state.settings
+    provider_flags = {
+        "openai": bool(settings.OPENAI_API_KEY and settings.OPENAI_API_KEY.strip()),
+        "gemini": bool(settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.strip()),
+        "openrouter": bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip()),
+    }
     return {
         "app_env": settings.APP_ENV,
         "app_version": settings.APP_VERSION,
         "providers": {
             "openai": {
-                "configured": bool(settings.OPENAI_API_KEY),
+                "configured": provider_flags["openai"],
+                "env_var": "OPENAI_API_KEY",
                 "masked_preview": _mask_secret_preview(settings.OPENAI_API_KEY),
             },
             "gemini": {
-                "configured": bool(settings.GEMINI_API_KEY),
+                "configured": provider_flags["gemini"],
+                "env_var": "GEMINI_API_KEY",
                 "masked_preview": _mask_secret_preview(settings.GEMINI_API_KEY),
             },
             "openrouter": {
-                "configured": bool(settings.OPENROUTER_API_KEY),
+                "configured": provider_flags["openrouter"],
+                "env_var": "OPENROUTER_API_KEY",
                 "masked_preview": _mask_secret_preview(settings.OPENROUTER_API_KEY),
             },
+        },
+        "diagnostics": {
+            "configured_providers": [k for k, v in provider_flags.items() if v],
+            "unconfigured_providers": [k for k, v in provider_flags.items() if not v],
         },
         "flags": {
             "ENABLE_EVAL_TEST_HOOKS": bool(settings.ENABLE_EVAL_TEST_HOOKS),

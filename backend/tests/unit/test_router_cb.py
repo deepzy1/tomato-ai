@@ -202,6 +202,75 @@ async def test_router_explicit_model_and_unknown_model_fallback() -> None:
     assert unknown[0].model_name == "gpt-4o"
 
 
+async def test_router_excludes_unconfigured_providers_and_preserves_explicit_provider() -> None:
+    redis = FakeRedis()
+    client = httpx.AsyncClient()
+
+    # 1. Only Gemini is configured; OpenAI & OpenRouter have no keys
+    gemini_only_registry = ProviderRegistry(
+        {
+            "openai": OpenAIAdapter(http_client=client, api_key=None),
+            "gemini": GeminiAdapter(http_client=client, api_key="AIza-test"),
+            "openrouter": OpenAIAdapter(
+                http_client=client,
+                api_key="",
+                base_url="https://openrouter.ai/api/v1",
+                name="openrouter",
+            ),
+        }
+    )
+    for policy in ("CHEAPEST", "FASTEST", "BEST_QUALITY"):
+        auto_candidates = await resolve_route_candidates(
+            requested_model="auto",
+            routing_policy=policy,
+            registry=gemini_only_registry,
+            redis_client=redis,
+        )
+        assert [c.provider_name for c in auto_candidates] == ["gemini"]
+
+    explicit_gemini = await resolve_route_candidates(
+        requested_model="gemini-3.5-flash-lite",
+        routing_policy="CHEAPEST",
+        registry=gemini_only_registry,
+        redis_client=redis,
+    )
+    assert [(c.provider_name, c.model_name) for c in explicit_gemini] == [
+        ("gemini", "gemini-3.5-flash-lite")
+    ]
+
+    # 2. No providers configured -> auto returns [], explicit returns only the requested provider
+    empty_registry = ProviderRegistry(
+        {
+            "openai": OpenAIAdapter(http_client=client, api_key=None),
+            "gemini": GeminiAdapter(http_client=client, api_key=None),
+            "openrouter": OpenAIAdapter(
+                http_client=client,
+                api_key=None,
+                base_url="https://openrouter.ai/api/v1",
+                name="openrouter",
+            ),
+        }
+    )
+    assert (
+        await resolve_route_candidates(
+            requested_model="auto",
+            routing_policy="CHEAPEST",
+            registry=empty_registry,
+            redis_client=redis,
+        )
+        == []
+    )
+    explicit_unconfigured_gemini = await resolve_route_candidates(
+        requested_model="gemini-3.5-flash-lite",
+        routing_policy="CHEAPEST",
+        registry=empty_registry,
+        redis_client=redis,
+    )
+    assert [(c.provider_name, c.model_name) for c in explicit_unconfigured_gemini] == [
+        ("gemini", "gemini-3.5-flash-lite")
+    ]
+
+
 async def test_circuit_breaker_state_transitions_closed_open_half_open_closed() -> None:
     redis = FakeRedis()
     cb = CircuitBreaker(

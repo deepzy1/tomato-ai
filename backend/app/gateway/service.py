@@ -421,6 +421,16 @@ class GatewayService:
         )
 
         if not candidates:
+            missing_env_vars = [
+                f"{pname.upper()}_API_KEY"
+                for pname in self._registry.provider_names
+                if (ad := self._registry.get(pname)) is not None and not ad.is_configured
+            ]
+            no_cred_msg = (
+                f"No LLM provider credentials are configured (missing: {', '.join(missing_env_vars)}). Configure at least one provider API key."
+                if missing_env_vars
+                else "No registered LLM providers available"
+            )
             await self._emit_error_trace(
                 trace_id=trace_id,
                 team_ctx=team_ctx,
@@ -430,7 +440,7 @@ class GatewayService:
                 status_code=503,
                 error_code="provider_unavailable",
                 prompt_summary=prompt_summary,
-                response_summary="No registered LLM providers available",
+                response_summary=no_cred_msg,
                 latency_ms=int((time.perf_counter() - req_start) * 1000),
                 timeline=timeline,
                 pii_redacted=pii_redacted,
@@ -438,7 +448,7 @@ class GatewayService:
             )
             raise GatewayError(
                 status_code=503,
-                message="No registered LLM providers available",
+                message=no_cred_msg,
                 error_type="upstream_error",
                 code="provider_unavailable",
             )
@@ -932,7 +942,12 @@ class GatewayService:
 
             # Candidate failed
             if attempt_err is not None:
-                await self._cb.record_failure(candidate.provider_name)
+                if not (
+                    attempt_err.status_code == 503
+                    and not attempt_err.retryable
+                    and "is not configured" in attempt_err.detail
+                ):
+                    await self._cb.record_failure(candidate.provider_name)
                 last_error = attempt_err
                 if idx == 0:
                     fallback_used = True
@@ -1141,7 +1156,12 @@ class GatewayService:
                 )
 
             if attempt_err is not None:
-                await self._cb.record_failure(candidate.provider_name)
+                if not (
+                    attempt_err.status_code == 503
+                    and not attempt_err.retryable
+                    and "is not configured" in attempt_err.detail
+                ):
+                    await self._cb.record_failure(candidate.provider_name)
                 last_error = attempt_err
                 if idx == 0:
                     fallback_used = True

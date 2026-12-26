@@ -414,3 +414,83 @@ async def test_pre_first_byte_streaming_fallback_on_upstream_429(settings: Setti
             assert "data: [DONE]" in resp.text
         finally:
             await _cleanup(settings, team_id, raw_key, app.state.redis)
+
+
+@respx.mock
+async def test_unconfigured_provider_errors_and_diagnostics(settings: Settings) -> None:
+    team_id, raw_key = await _setup_team(settings, routing_policy="CHEAPEST")
+
+    # Ensure unconfigured adapters never mask missing credentials or real upstream errors
+    no_key_settings = settings.model_copy(
+        update={
+            "OPENAI_API_KEY": None,
+            "GEMINI_API_KEY": None,
+            "OPENROUTER_API_KEY": None,
+            "RETRY_BACKOFF_MS": 0,
+        }
+    )
+    app = create_app(no_key_settings)
+    async with app.router.lifespan_context(app):
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                # 1. Safe diagnostics show all 3 providers unconfigured without exposing values
+                r_settings = await ac.get("/api/admin/settings")
+                assert r_settings.status_code == 200
+                diag = r_settings.json()["diagnostics"]
+                assert diag["configured_providers"] == []
+                assert diag["unconfigured_providers"] == ["openai", "gemini", "openrouter"]
+
+                r_prov = await ac.get("/api/admin/providers")
+                assert r_prov.status_code == 200
+                assert r_prov.json()["diagnostics"]["configured_providers"] == []
+
+                # 2. Explicit Gemini with missing GEMINI_API_KEY reports GEMINI_API_KEY (never OPENAI_API_KEY)
+                r_gem = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "gemini-3.5-flash-lite",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                assert r_gem.status_code == 503
+                assert "GEMINI_API_KEY is not configured" in r_gem.json()["error"]["message"]
+                assert "OPENAI_API_KEY" not in r_gem.json()["error"]["message"]
+
+                # 3. Auto with no configured credentials lists missing provider env vars (not just OpenRouter)
+                r_auto = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "auto",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                assert r_auto.status_code == 503
+                msg_auto = r_auto.json()["error"]["message"]
+                assert "No LLM provider credentials are configured" in msg_auto
+                assert "GEMINI_API_KEY" in msg_auto
+
+                # 4. Configured Gemini returning upstream 429 does NOT get masked by unconfigured OpenAI
+                respx.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+                ).mock(
+                    return_value=httpx.Response(
+                        429, json={"error": {"message": "Gemini quota exceeded"}}
+                    )
+                )
+                app.state.provider_registry.get("gemini")._api_key = "AIza-test-only"
+                r_gem_err = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "gemini-3.5-flash-lite",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                assert r_gem_err.status_code == 503
+                assert "Gemini quota exceeded" in r_gem_err.json()["error"]["message"]
+                assert "OPENAI_API_KEY" not in r_gem_err.json()["error"]["message"]
+        finally:
+            await _cleanup(settings, team_id, raw_key, app.state.redis)
