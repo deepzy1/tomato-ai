@@ -10,6 +10,22 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
 
 
+@router.api_route("/", methods=["GET", "HEAD"])
+async def root(request: Request) -> JSONResponse:
+    """Return service metadata for root probes and browser visits."""
+    settings = request.app.state.settings
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "service": "Tomato AI LLM Gateway Platform",
+            "status": "ok",
+            "version": settings.APP_VERSION,
+            "docs": "/docs",
+            "health": "/health",
+        },
+    )
+
+
 @router.get("/health")
 async def health_check(request: Request) -> JSONResponse:
     """Verify PostgreSQL and Redis connectivity and return service readiness."""

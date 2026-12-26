@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.api.health import health_check
+from app.api.health import health_check, root
 from app.core.config import Settings, normalize_database_url
 from app.core.errors import GatewayError, openai_error_payload, openai_error_response
 from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key, mask_api_key
@@ -198,3 +198,22 @@ async def test_health_check_logs_postgres_exception_on_failure(caplog) -> None:
         "version": "0.1.0",
     }
     assert "PostgreSQL health check failed (ConnectionRefusedError)" in caplog.text
+
+
+async def test_root_endpoint_returns_service_metadata() -> None:
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(settings=Settings(_env_file=None))
+        )
+    )
+
+    resp = await root(fake_request)
+
+    assert resp.status_code == 200
+    assert json.loads(resp.body) == {
+        "service": "Tomato AI LLM Gateway Platform",
+        "status": "ok",
+        "version": "0.1.0",
+        "docs": "/docs",
+        "health": "/health",
+    }
