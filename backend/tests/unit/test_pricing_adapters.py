@@ -6,7 +6,12 @@ import httpx
 import pytest
 import respx
 
-from app.core.pricing import calculate_cost_inr, get_model_pricing
+from app.core.pricing import (
+    UnknownModelPricingError,
+    calculate_cost_inr,
+    get_model_pricing,
+    is_free_openrouter_model,
+)
 from app.providers.base import (
     NormalizedChatRequest,
     NormalizedMessage,
@@ -44,7 +49,92 @@ def test_pricing_custom_exchange_rate_and_unknown_model() -> None:
     )
     assert cost == Decimal("0.017000")
     assert get_model_pricing("unknown-model-xyz") is None
-    assert calculate_cost_inr("unknown-model-xyz", 100, 100) == Decimal("0.000000")
+    # Unknown paid models must fail safely with conservative non-zero fallback pricing (not ₹0)
+    fallback_cost = calculate_cost_inr("unknown-model-xyz", 100, 100)
+    assert fallback_cost == Decimal("0.106250")
+    assert fallback_cost > Decimal("0.000000")
+    with pytest.raises(UnknownModelPricingError):
+        calculate_cost_inr("unknown-model-xyz", 100, 100, strict_unknown=True)
+
+
+def test_openrouter_free_vs_paid_and_provider_cost_pricing() -> None:
+    # 1. openrouter/free -> always ₹0
+    assert is_free_openrouter_model("openrouter/free") is True
+    assert calculate_cost_inr("openrouter/free", 5000, 2000) == Decimal("0.000000")
+
+    # 2. Valid model IDs ending in :free -> ₹0
+    for free_id in (
+        "liquid/lfm-3-1.7b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+        "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+    ):
+        assert is_free_openrouter_model(free_id) is True
+        p = get_model_pricing(free_id)
+        assert p is not None and p.provider == "openrouter"
+        assert calculate_cost_inr(free_id, 1000, 1000) == Decimal("0.000000")
+
+    # Malformed :free IDs must NOT get free pricing
+    for bogus_free in (":free", "/:free", "openrouter/:free", "gpt-4o:free"):
+        assert is_free_openrouter_model(bogus_free) is False
+        assert calculate_cost_inr(bogus_free, 100, 100) > Decimal("0.000000")
+
+    # 3. openrouter/ paid models must NEVER receive ₹0
+    claude_or_prefix = get_model_pricing("openrouter/anthropic/claude-3.5-sonnet")
+    assert claude_or_prefix is not None
+    assert claude_or_prefix.provider == "openrouter"
+    assert calculate_cost_inr(
+        "openrouter/anthropic/claude-3.5-sonnet", 1000, 1000
+    ) == Decimal("1.530000")
+    assert calculate_cost_inr("openrouter/openai/gpt-4o", 2000, 1000) == Decimal("1.275000")
+    assert calculate_cost_inr("openrouter/auto", 1000, 1000) > Decimal("0.000000")
+    assert calculate_cost_inr("openrouter/some-vendor/paid-model", 100, 100) > Decimal("0.000000")
+
+    # 4. Paid provider/model IDs must NEVER receive ₹0
+    claude_direct = get_model_pricing("anthropic/claude-3.5-sonnet")
+    assert claude_direct is not None and claude_direct.provider == "openrouter"
+    assert calculate_cost_inr("anthropic/claude-3.5-sonnet", 1000, 1000) == Decimal("1.530000")
+    assert calculate_cost_inr("openai/gpt-4o-mini", 1000, 1000) == Decimal("0.063800")
+    assert calculate_cost_inr("deepseek/deepseek-chat", 1000, 1000) == Decimal("0.116500")
+    # Uncatalogued provider/model falls back conservatively rather than returning ₹0
+    assert get_model_pricing("cohere/command-r-plus") is None
+    assert calculate_cost_inr("cohere/command-r-plus", 1000, 1000) == Decimal("1.062500")
+
+    # 5. Trustworthy provider-reported cost vs untrustworthy 0 / negative / NaN
+    assert calculate_cost_inr(
+        "cohere/command-r-plus",
+        1000,
+        1000,
+        usd_to_inr_rate=85.0,
+        provider_cost_usd=Decimal("0.02"),
+    ) == Decimal("1.700000")
+    assert calculate_cost_inr(
+        "cohere/command-r-plus",
+        1000,
+        1000,
+        provider_cost_inr=Decimal("2.50"),
+    ) == Decimal("2.500000")
+    # Untrustworthy 0 / negative / NaN provider cost is ignored for paid/unknown models
+    assert calculate_cost_inr(
+        "anthropic/claude-3.5-sonnet",
+        1000,
+        1000,
+        provider_cost_usd=0.0,
+    ) == Decimal("1.530000")
+    assert calculate_cost_inr(
+        "cohere/command-r-plus",
+        1000,
+        1000,
+        provider_cost_usd=-1.0,
+    ) == Decimal("1.062500")
+    assert calculate_cost_inr(
+        "cohere/command-r-plus",
+        1000,
+        1000,
+        provider_cost_usd=float("nan"),
+    ) == Decimal("1.062500")
+    # Strict mode raises for unknown models without trustworthy provider cost
+    with pytest.raises(UnknownModelPricingError):
+        calculate_cost_inr("cohere/command-r-plus", 1000, 1000, strict_unknown=True)
 
 
 @respx.mock
