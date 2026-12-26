@@ -16,7 +16,12 @@ from app.db.models import (
     PromptVersion,
     Team,
 )
-from app.db.seed import SEED_API_KEYS, _INSECURE_DEMO_KEY_HASHES, seed_database
+from app.db.seed import (
+    SEED_API_KEYS,
+    SEED_TEAMS,
+    _INSECURE_DEMO_KEY_HASHES,
+    seed_database,
+)
 from app.db.session import create_engine_and_sessionmaker
 from app.main import create_app
 
@@ -136,13 +141,59 @@ async def test_seed_is_idempotent(settings: Settings) -> None:
                 select(func.count()).select_from(PlatformSetting)
             )
 
-            assert teams_count == 7
+            assert teams_count == len(SEED_TEAMS) == 44
             assert keys_count == 5
             assert prompts_count == 5
             assert versions_count == 9
             assert datasets_count == 1
             assert orders_count == 3
             assert settings_count == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_seed_preserves_manual_software_team_and_creates_45_total(
+    settings: Settings,
+) -> None:
+    engine, _ = create_engine_and_sessionmaker(settings)
+    try:
+        async with engine.connect() as conn:
+            outer_tx = await conn.begin()
+            try:
+                session = AsyncSession(
+                    bind=conn,
+                    expire_on_commit=False,
+                    join_transaction_mode="create_savepoint",
+                )
+                # Simulate existing manually created Software team before seeding.
+                software_team = Team(
+                    id="tm_manual_software",
+                    name="Software",
+                    routing_policy="CHEAPEST",
+                    rpm_limit=60,
+                    is_demo_seed=False,
+                )
+                session.add(software_team)
+                await session.commit()
+
+                first_counts = await seed_database(session, production=True)
+                second_counts = await seed_database(session, production=True)
+
+                total_teams = await session.scalar(select(func.count()).select_from(Team))
+                demo_teams = await session.scalar(
+                    select(func.count()).select_from(Team).where(Team.is_demo_seed.is_(True))
+                )
+                manual_team = await session.get(Team, "tm_manual_software")
+
+                assert demo_teams == 44
+                assert total_teams == 45
+                assert manual_team is not None
+                assert manual_team.name == "Software"
+                assert manual_team.is_demo_seed is False
+                assert first_counts["teams"] <= 44
+                assert all(v == 0 for v in second_counts.values())
+            finally:
+                await outer_tx.rollback()
     finally:
         await engine.dispose()
 

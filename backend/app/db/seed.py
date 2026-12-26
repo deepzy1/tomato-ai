@@ -129,6 +129,78 @@ SEED_TEAMS = [
     },
 ]
 
+_ADDITIONAL_DEMO_TEAM_SPECS = [
+    ("tm_prod_08", "Payments Risk", "Transaction anomaly scoring and chargeback triage.", "Aarav Kulkarni", "BEST_QUALITY", 180, "18000.0000", "6300.000000", 14_000_000, 4_900_000, ["gambling", "unapproved_financial_advice"], "Active"),
+    ("tm_prod_09", "Catalog Search", "Semantic query expansion and attribute enrichment.", "Divya Menon", "FASTEST", 400, "16000.0000", "5400.000000", 16_000_000, 5_400_000, ["violence"], "Active"),
+    ("tm_prod_10", "Checkout Assistant", "Cart recovery prompts and payment guidance.", "Karan Malhotra", "FASTEST", 320, "14000.0000", "4100.000000", 14_000_000, 4_100_000, ["competitor_pricing", "gambling"], "Active"),
+    ("tm_prod_11", "Logistics Dispatch", "Route exception summaries and hub escalations.", "Neha Joshi", "CHEAPEST", 220, "12000.0000", "3800.000000", 12_000_000, 3_800_000, ["violence"], "Active"),
+    ("tm_prod_12", "Fraud Detection", "Account takeover detection and KYC review.", "Arjun Bansal", "BEST_QUALITY", 260, "25000.0000", "11200.000000", 22_000_000, 9_800_000, ["gambling", "unapproved_financial_advice"], "Active"),
+    ("tm_prod_13", "Seller Onboarding", "Catalog compliance checks and onboarding Q&A.", "Pooja Verma", "CHEAPEST", 140, "9000.0000", "2950.000000", 9_000_000, 2_950_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_14", "Merchant Support", "Payout clarifications and settlement ticket triage.", "Rahul Sengupta", "FASTEST", 240, "15000.0000", "6100.000000", 15_000_000, 6_100_000, ["unapproved_financial_advice"], "Active"),
+    ("tm_prod_15", "Trust & Safety", "Review moderation and policy enforcement classifiers.", "Shruti Kapoor", "BEST_QUALITY", 200, "18000.0000", "15100.000000", 16_000_000, 13_400_000, ["violence", "political_endorsement"], "Near Limit"),
+    ("tm_prod_16", "Pricing Intelligence", "Margin guardrails and promotional elasticity briefs.", "Nikhil Agarwal", "BEST_QUALITY", 120, "11000.0000", "3200.000000", 10_000_000, 3_200_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_17", "Ad Creative Studio", "Sponsored listing headlines and festive copy.", "Tanvi Deshpande", "BEST_QUALITY", 160, "13000.0000", "4750.000000", 12_000_000, 4_500_000, ["political_endorsement", "violence"], "Active"),
+    ("tm_prod_18", "Supply Chain Ops", "Supplier delay digests and replenishment alerts.", "Varun Bhatia", "CHEAPEST", 150, "8500.0000", "2400.000000", 8_000_000, 2_400_000, ["gambling"], "Active"),
+    ("tm_prod_19", "Inventory Forecasting", "Seasonal demand anomaly explanations.", "Ishita Chatterjee", "BEST_QUALITY", 90, "10000.0000", "3600.000000", 9_000_000, 3_100_000, ["unapproved_financial_advice"], "Active"),
+    ("tm_prod_20", "Voice Support Bot", "Real-time IVR transcripts and intent resolution.", "Manish Tiwari", "FASTEST", 350, "22000.0000", "9400.000000", 24_000_000, 10_200_000, ["violence", "personal_medical_advice"], "Active"),
+    ("tm_prod_21", "Mobile Growth", "Push notification variants and onboarding nudges.", "Sneha Reddy", "CHEAPEST", 180, "7500.0000", "1950.000000", 7_000_000, 1_950_000, ["gambling", "political_endorsement"], "Active"),
+    ("tm_prod_22", "Loyalty & Rewards", "Membership tier queries and cashback explanations.", "Deepak Choudhary", "CHEAPEST", 140, "6000.0000", "5100.000000", 6_000_000, 5_100_000, ["gambling"], "Near Limit"),
+    ("tm_prod_23", "Partner Integrations", "Webhook payload mapping and partner API docs Q&A.", "Ritu Saxena", "FASTEST", 200, "12000.0000", "4300.000000", 11_000_000, 4_000_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_24", "Legal & Compliance", "Contract clause extraction and DPDP policy checks.", "Sanjay Kulkarni", "BEST_QUALITY", 60, "9500.0000", "2150.000000", 6_000_000, 1_600_000, ["unapproved_financial_advice", "political_endorsement"], "Active"),
+    ("tm_prod_25", "Data Platform", "SQL lineage explanations and pipeline alert triage.", "Aditi Ghosh", "BEST_QUALITY", 210, "16000.0000", "5800.000000", 16_000_000, 5_200_000, ["gambling"], "Active"),
+    ("tm_prod_26", "Platform SRE", "Incident timeline summaries and runbook lookups.", "Harshvardhan Patil", "FASTEST", 280, "14000.0000", "4900.000000", 14_000_000, 4_900_000, ["violence"], "Active"),
+    ("tm_prod_27", "Developer Experience", "Internal SDK doc search and changelog synthesis.", "Kavya Subramanian", "BEST_QUALITY", 190, "12500.0000", "3750.000000", 12_000_000, 3_500_000, ["gambling"], "Active"),
+    ("tm_prod_28", "Security Operations", "Vulnerability triage and SIEM alert enrichment.", "Pranav Gokhale", "BEST_QUALITY", 150, "20000.0000", "7200.000000", 15_000_000, 5_800_000, ["violence", "gambling"], "Active"),
+    ("tm_prod_29", "QA Automation", "Synthetic test case generation and regression triage.", "Nandini Pillai", "CHEAPEST", 300, "6500.0000", "2100.000000", 10_000_000, 3_300_000, ["violence"], "Active"),
+    ("tm_prod_30", "Localization Hub", "Regional Indian language storefront translations.", "Gaurav Mishra", "CHEAPEST", 170, "8000.0000", "2650.000000", 9_000_000, 2_900_000, ["political_endorsement"], "Active"),
+    ("tm_prod_31", "Recommendations AI", "Personalized bundle explanations and ranking copy.", "Swati Krishnan", "FASTEST", 380, "24000.0000", "10800.000000", 25_000_000, 11_400_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_32", "Billing & Tax", "GST invoice parsing and credit-note reconciliation.", "Vivek Nambiar", "BEST_QUALITY", 100, "10000.0000", "3100.000000", 8_000_000, 2_700_000, ["unapproved_financial_advice"], "Active"),
+    ("tm_prod_33", "Procurement", "Vendor quote comparison and PO summary drafts.", "Megha Singhal", "CHEAPEST", 80, "5500.0000", "1450.000000", 5_000_000, 1_450_000, ["gambling"], "Active"),
+    ("tm_prod_34", "Enterprise Sales", "RFP response drafting and account research briefs.", "Rajeshwari Hegde", "BEST_QUALITY", 160, "15000.0000", "6400.000000", 14_000_000, 5_600_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_35", "Customer Insights", "NPS survey clustering and theme extraction.", "Tarun Bhardwaj", "CHEAPEST", 130, "7000.0000", "2300.000000", 7_000_000, 2_300_000, ["personal_medical_advice"], "Active"),
+    ("tm_prod_36", "Knowledge Base", "Help-center article drafting and FAQ updates.", "Pallavi Deshmukh", "FASTEST", 220, "9000.0000", "3150.000000", 10_000_000, 3_500_000, ["political_endorsement"], "Active"),
+    ("tm_prod_37", "Courier Tracking", "Last-mile delay notifications and ETA rewrites.", "Saurabh Jain", "FASTEST", 260, "8500.0000", "7100.000000", 9_000_000, 7_400_000, ["violence"], "Near Limit"),
+    ("tm_prod_38", "Returns Processing", "Return reason classification and inspection notes.", "Ankita Sinha", "CHEAPEST", 190, "7500.0000", "2800.000000", 8_000_000, 2_800_000, ["gambling"], "Active"),
+    ("tm_prod_39", "Vendor Portal", "Seller policy assistant and dispute summaries.", "Kunal Chopra", "CHEAPEST", 110, "5000.0000", "1650.000000", 5_000_000, 1_650_000, ["competitor_pricing"], "Active"),
+    ("tm_prod_40", "Legacy Batch Sandbox", "Deprecated nightly summarization batch job.", "Devendra Rawat", "CHEAPEST", 40, "3000.0000", "3180.000000", 2_000_000, 1_950_000, ["gambling", "violence"], "Suspended"),
+    ("tm_prod_41", "Growth Experiments", "A/B copy generation and landing page summaries.", "Shreya Banerjee", "FASTEST", 210, "11000.0000", "3900.000000", 11_000_000, 3_900_000, ["political_endorsement"], "Active"),
+    ("tm_prod_42", "Voice Commerce", "Multilingual voice-cart intent and order lookup.", "Aditya Kulkarni", "FASTEST", 290, "17500.0000", "6250.000000", 18_000_000, 6_400_000, ["violence", "gambling"], "Active"),
+    ("tm_prod_43", "Fraud Analytics", "Post-incident fraud pattern clustering and memos.", "Simran Kaur", "BEST_QUALITY", 140, "14500.0000", "4850.000000", 12_000_000, 4_100_000, ["unapproved_financial_advice"], "Active"),
+    ("tm_prod_44", "Marketplace Trust", "Counterfeit listing detection and seller warnings.", "Yashwant Verma", "BEST_QUALITY", 175, "13500.0000", "4400.000000", 13_000_000, 4_200_000, ["violence", "competitor_pricing"], "Active"),
+]
+
+SEED_TEAMS.extend(
+    {
+        "id": team_id,
+        "name": name,
+        "description": description,
+        "owner": owner,
+        "routing_policy": policy,
+        "rpm_limit": rpm,
+        "monthly_budget_inr": Decimal(budget_inr),
+        "current_spend_inr": Decimal(spend_inr),
+        "token_budget": token_budget,
+        "tokens_used": tokens_used,
+        "blocked_topics": blocked_topics,
+        "status": status,
+        "is_demo_seed": True,
+    }
+    for (
+        team_id,
+        name,
+        description,
+        owner,
+        policy,
+        rpm,
+        budget_inr,
+        spend_inr,
+        token_budget,
+        tokens_used,
+        blocked_topics,
+        status,
+    ) in _ADDITIONAL_DEMO_TEAM_SPECS
+)
+
 SEED_API_KEYS = [
     {
         "id": "key_1",
