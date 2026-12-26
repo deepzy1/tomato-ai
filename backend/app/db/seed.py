@@ -3,12 +3,13 @@
 import asyncio
 from datetime import date
 from decimal import Decimal
+import logging
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
-from app.core.security import API_KEY_PREFIX, hash_api_key
+from app.core.config import get_settings, is_production_env, redact_url_credentials
+from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key
 from app.db.models import (
     ApiKey,
     EvalDataset,
@@ -180,6 +181,11 @@ SEED_API_KEYS = [
         "request_count": 42_000,
     },
 ]
+
+_INSECURE_DEMO_KEY_HASHES = frozenset(item["key_hash"] for item in SEED_API_KEYS)
+_SEED_ADVISORY_LOCK_ID = 84291045
+
+logger = logging.getLogger(__name__)
 
 SEED_PROMPTS = [
     {
@@ -414,47 +420,102 @@ SEED_MOCK_ORDERS = [
 ]
 
 
-async def seed_database(session: AsyncSession) -> None:
+async def seed_database(
+    session: AsyncSession,
+    *,
+    production: bool | None = None,
+) -> dict[str, int]:
     """Idempotently populate initial demo teams, keys, prompts, datasets, orders, and settings."""
+    is_prod = is_production_env() if production is None else production
+    counts: dict[str, int] = {
+        "teams": 0,
+        "api_keys": 0,
+        "rotated_insecure_keys": 0,
+        "prompts": 0,
+        "prompt_versions": 0,
+        "eval_datasets": 0,
+        "mock_orders": 0,
+        "platform_settings": 0,
+    }
+
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await session.execute(text(f"SELECT pg_advisory_xact_lock({_SEED_ADVISORY_LOCK_ID})"))
+
     for team_data in SEED_TEAMS:
-        existing_team = await session.get(Team, team_data["id"])
+        existing_team = await session.scalar(
+            select(Team).where(
+                or_(Team.id == team_data["id"], Team.name == team_data["name"])
+            )
+        )
         if existing_team is None:
             session.add(Team(**team_data))
+            counts["teams"] += 1
 
     await session.flush()
 
     for key_data in SEED_API_KEYS:
         existing_key = await session.get(ApiKey, key_data["id"])
         if existing_key is None:
-            session.add(ApiKey(**key_data))
+            payload = dict(key_data)
+            if is_prod:
+                # Never expose hardcoded repository tokens in production; assign a discarded
+                # cryptographically random SHA-256 hash so showcase rows cannot authenticate.
+                payload["key_hash"] = hash_api_key(generate_api_key())
+            session.add(ApiKey(**payload))
+            counts["api_keys"] += 1
+        elif is_prod and existing_key.key_hash in _INSECURE_DEMO_KEY_HASHES:
+            existing_key.key_hash = hash_api_key(generate_api_key())
+            counts["rotated_insecure_keys"] += 1
 
     for prompt_data in SEED_PROMPTS:
         versions = prompt_data["versions"]
         prompt_fields = {k: v for k, v in prompt_data.items() if k != "versions"}
-        existing_prompt = await session.get(Prompt, prompt_fields["id"])
+        existing_prompt = await session.scalar(
+            select(Prompt).where(
+                or_(
+                    Prompt.id == prompt_fields["id"],
+                    Prompt.name == prompt_fields["name"],
+                )
+            )
+        )
         if existing_prompt is None:
             session.add(Prompt(**prompt_fields))
             await session.flush()
+            counts["prompts"] += 1
+            target_prompt_id = prompt_fields["id"]
+        else:
+            target_prompt_id = existing_prompt.id
 
         for ver_data in versions:
             existing_ver = await session.scalar(
                 select(PromptVersion).where(
-                    PromptVersion.prompt_id == prompt_fields["id"],
+                    PromptVersion.prompt_id == target_prompt_id,
                     PromptVersion.version == ver_data["version"],
                 )
             )
             if existing_ver is None:
-                session.add(PromptVersion(prompt_id=prompt_fields["id"], **ver_data))
+                session.add(PromptVersion(prompt_id=target_prompt_id, **ver_data))
+                counts["prompt_versions"] += 1
 
     for dataset_data in SEED_EVAL_DATASETS:
-        existing_ds = await session.get(EvalDataset, dataset_data["id"])
+        existing_ds = await session.scalar(
+            select(EvalDataset).where(
+                or_(
+                    EvalDataset.id == dataset_data["id"],
+                    EvalDataset.name == dataset_data["name"],
+                )
+            )
+        )
         if existing_ds is None:
             session.add(EvalDataset(**dataset_data))
+            counts["eval_datasets"] += 1
 
     for order_data in SEED_MOCK_ORDERS:
         existing_order = await session.get(MockOrder, order_data["order_id"])
         if existing_order is None:
             session.add(MockOrder(**order_data))
+            counts["mock_orders"] += 1
 
     existing_settings = await session.get(PlatformSetting, 1)
     if existing_settings is None:
@@ -468,20 +529,42 @@ async def seed_database(session: AsyncSession) -> None:
                 json_repair_retries=1,
             )
         )
+        counts["platform_settings"] += 1
 
     await session.commit()
+    return counts
 
 
 async def run_seed() -> None:
     """Create a database session from Settings and run seed_database."""
     settings = get_settings()
+    is_prod = is_production_env(settings)
     engine, session_factory = create_engine_and_sessionmaker(settings)
     try:
         async with session_factory() as session:
-            await seed_database(session)
+            counts = await seed_database(session, production=is_prod)
+        logger.info(
+            "Seed completed (mode=%s): %s",
+            "production" if is_prod else "development",
+            counts,
+        )
+    except Exception as exc:
+        logger.error(
+            "Seed failed (%s): %s",
+            type(exc).__name__,
+            redact_url_credentials(str(exc)),
+        )
+        raise
     finally:
         await engine.dispose()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_seed())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)-5.5s [%(name)s] %(message)s",
+    )
+    try:
+        asyncio.run(run_seed())
+    except Exception as exc:
+        raise SystemExit(1) from exc

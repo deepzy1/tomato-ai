@@ -2,8 +2,11 @@
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.refund_agent import _SEED_CS_KEY_TOKEN, _resolve_agent_api_key
 from app.core.config import Settings
+from app.core.security import hash_api_key
 from app.db.models import (
     ApiKey,
     EvalDataset,
@@ -13,7 +16,7 @@ from app.db.models import (
     PromptVersion,
     Team,
 )
-from app.db.seed import seed_database
+from app.db.seed import SEED_API_KEYS, _INSECURE_DEMO_KEY_HASHES, seed_database
 from app.db.session import create_engine_and_sessionmaker
 from app.main import create_app
 
@@ -142,3 +145,80 @@ async def test_seed_is_idempotent(settings: Settings) -> None:
             assert settings_count == 1
     finally:
         await engine.dispose()
+
+
+async def test_production_seed_disables_hardcoded_tokens_and_preserves_user_data(
+    settings: Settings,
+) -> None:
+    engine, _ = create_engine_and_sessionmaker(settings)
+    try:
+        async with engine.connect() as conn:
+            outer_tx = await conn.begin()
+            try:
+                session = AsyncSession(
+                    bind=conn,
+                    expire_on_commit=False,
+                    join_transaction_mode="create_savepoint",
+                )
+                # Seed once in production mode and repeat to verify idempotency.
+                await seed_database(session, production=True)
+                second_counts = await seed_database(session, production=True)
+                assert all(v == 0 for v in second_counts.values())
+
+                # Known hardcoded repository tokens must never be active in production.
+                for item in SEED_API_KEYS:
+                    row = await session.get(ApiKey, item["id"])
+                    assert row is not None
+                    assert row.key_hash not in _INSECURE_DEMO_KEY_HASHES
+                    assert row.key_hash != hash_api_key(_SEED_CS_KEY_TOKEN)
+
+                # User-created teams and keys must remain completely untouched.
+                user_team = Team(
+                    id="tm_user_prod_check",
+                    name="User Prod Team",
+                    is_demo_seed=False,
+                )
+                user_key_hash = hash_api_key("tomato_live_user_secret_token_value")
+                user_key = ApiKey(
+                    id="key_user_prod_check",
+                    team_id=user_team.id,
+                    name="User Prod Key",
+                    key_hash=user_key_hash,
+                    key_prefix="tomato_live_••••••••••alue",
+                    status="Active",
+                )
+                session.add(user_team)
+                await session.flush()
+                session.add(user_key)
+                await session.commit()
+
+                await seed_database(session, production=True)
+                reloaded_key = await session.get(ApiKey, "key_user_prod_check")
+                assert reloaded_key is not None
+                assert reloaded_key.key_hash == user_key_hash
+            finally:
+                await outer_tx.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_refund_agent_does_not_use_hardcoded_seed_token_in_production(
+    settings: Settings,
+) -> None:
+    prod_settings = settings.model_copy(
+        update={"APP_ENV": "production", "AGENT_API_KEY": None}
+    )
+    app = create_app(prod_settings)
+    async with app.router.lifespan_context(app):
+        resolved_key = await _resolve_agent_api_key(app)
+        assert resolved_key != _SEED_CS_KEY_TOKEN
+        assert resolved_key.startswith("tomato_live_")
+
+        # Clean up the ephemeral runtime key created for this test.
+        async with app.state.db_session_factory() as session:
+            row = await session.scalar(
+                select(ApiKey).where(ApiKey.key_hash == hash_api_key(resolved_key))
+            )
+            if row is not None:
+                await session.delete(row)
+                await session.commit()

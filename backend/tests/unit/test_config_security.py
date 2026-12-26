@@ -10,7 +10,12 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 
 from app.api.health import health_check
-from app.core.config import Settings, normalize_database_url
+from app.core.config import (
+    Settings,
+    is_production_env,
+    normalize_database_url,
+    redact_url_credentials,
+)
 from app.core.errors import GatewayError, openai_error_payload, openai_error_response
 from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key, mask_api_key
 from app.db.session import create_engine_and_sessionmaker
@@ -242,3 +247,21 @@ async def test_frontend_dashboard_assets_and_docs_served() -> None:
         assert "/health" in paths
         assert "/v1/chat/completions" in paths
         assert "/api/admin/health" in paths
+
+
+def test_is_production_env_and_redact_url_credentials(monkeypatch) -> None:
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+
+    assert is_production_env(Settings(_env_file=None, APP_ENV="development")) is False
+    assert is_production_env(Settings(_env_file=None, APP_ENV="production")) is True
+    assert is_production_env(Settings(_env_file=None, APP_ENV="Staging")) is True
+
+    monkeypatch.setenv("RENDER", "true")
+    assert is_production_env(Settings(_env_file=None, APP_ENV="development")) is True
+
+    scrubbed = redact_url_credentials(
+        "connect failed for postgresql+asyncpg://user:s3cr3t_pw@db.example.com:5432/postgres"
+    )
+    assert "s3cr3t_pw" not in scrubbed
+    assert "://<redacted>@db.example.com:5432/postgres" in scrubbed

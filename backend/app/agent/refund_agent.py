@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy import select
 
 from app.agent.tools import REFUND_AGENT_TOOLS, execute_refund_tool
+from app.core.config import is_production_env
 from app.core.security import generate_api_key, hash_api_key, mask_api_key
 from app.db.models import ApiKey, Team
 from app.prompts.service import get_production_prompt
@@ -41,16 +42,17 @@ async def _resolve_agent_api_key(app: FastAPI) -> str:
 
     session_factory = app.state.db_session_factory
     async with session_factory() as session:
-        # Use seeded Customer Support key if present & active
-        seeded_hash = hash_api_key(_SEED_CS_KEY_TOKEN)
-        seeded_row = await session.scalar(
-            select(ApiKey).where(ApiKey.key_hash == seeded_hash, ApiKey.status == "Active")
-        )
-        if seeded_row is not None:
-            team = await session.get(Team, seeded_row.team_id)
-            if team is not None and team.status != "Suspended":
-                app.state.agent_runtime_api_key = _SEED_CS_KEY_TOKEN
-                return _SEED_CS_KEY_TOKEN
+        # Use seeded Customer Support key only in non-production environments.
+        if not is_production_env(settings):
+            seeded_hash = hash_api_key(_SEED_CS_KEY_TOKEN)
+            seeded_row = await session.scalar(
+                select(ApiKey).where(ApiKey.key_hash == seeded_hash, ApiKey.status == "Active")
+            )
+            if seeded_row is not None:
+                team = await session.get(Team, seeded_row.team_id)
+                if team is not None and team.status != "Suspended":
+                    app.state.agent_runtime_api_key = _SEED_CS_KEY_TOKEN
+                    return _SEED_CS_KEY_TOKEN
 
         # Ensure a Customer Support team exists (for unseeded test DBs)
         team = await session.get(Team, _SEED_CS_TEAM_ID)

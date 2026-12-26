@@ -1,7 +1,9 @@
 """Application settings loaded from environment variables and .env files."""
 
 from functools import lru_cache
+import os
 from pathlib import Path
+import re
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,6 +16,8 @@ _POSTGRES_PREFIXES = ("postgres+", "postgresql+")
 _UNSUPPORTED_ASYNCPG_PARAMS = ("channel_binding", "pgbouncer")
 _SSL_TRUTHY_VALUES = {"1", "true", "yes"}
 _SSL_FALSY_VALUES = {"0", "false", "no"}
+_PRODUCTION_ENV_VALUES = frozenset({"production", "prod", "staging"})
+_URL_CREDENTIALS_RE = re.compile(r"://[^:@\s]+:[^@\s]+@")
 
 
 def normalize_database_url(url: str) -> str:
@@ -116,3 +120,18 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return a cached Settings instance."""
     return Settings()
+
+
+def is_production_env(settings: Settings | None = None) -> bool:
+    """Return True when running in production/staging or on Render."""
+    cfg = settings or get_settings()
+    env_name = (cfg.APP_ENV or "").strip().lower()
+    if env_name in _PRODUCTION_ENV_VALUES:
+        return True
+    render_flag = os.getenv("RENDER", "").strip().lower()
+    return render_flag in _SSL_TRUTHY_VALUES
+
+
+def redact_url_credentials(text: str) -> str:
+    """Scrub user:password segments from connection URLs before logging."""
+    return _URL_CREDENTIALS_RE.sub("://<redacted>@", text)
