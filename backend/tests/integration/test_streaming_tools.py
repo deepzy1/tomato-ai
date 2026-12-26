@@ -337,3 +337,141 @@ async def test_tool_calling_non_streaming_and_streaming(settings: Settings) -> N
                 )
         finally:
             await _teardown(settings, team_id, raw_key, app.state.redis)
+
+
+@respx.mock
+async def test_gateway_openrouter_streaming_reasoning_and_fallback(settings: Settings) -> None:
+    team_id, raw_key = await _setup_team_and_key(settings)
+
+    # 1. Reasoning-only + empty/null + mixed reasoning/content + normal content + [DONE]
+    or_content_sse = (
+        'data: {"id":"gen-gw-1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"hidden thought"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-gw-1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":null,"reasoning_details":[{"type":"reasoning.text","text":"internal trace"}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-gw-1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":"pong","reasoning":"done"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-gw-1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    # 2. Stream completion without assistant content (finish_reason="length" after reasoning)
+    or_empty_finish_sse = (
+        'data: {"id":"gen-gw-2","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"exhausted tokens"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-gw-2","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":12,"completion_tokens":32,"total_tokens":44}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    # 3. Reasoning-only stream that ends abruptly without content, tools, or finish_reason
+    or_abrupt_sse = (
+        'data: {"id":"gen-gw-3","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"aborted reasoning"},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    gemini_fallback_sse = (
+        'data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Fallback ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2,"totalTokenCount":10},"modelVersion":"gemini-2.0-flash"}\n\n'
+    )
+
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=or_content_sse.encode()
+            ),
+            httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=or_empty_finish_sse.encode(),
+            ),
+            # Retry x2 on abrupt reasoning-only empty stream before falling back to Gemini
+            httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=or_abrupt_sse.encode()
+            ),
+            httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=or_abrupt_sse.encode()
+            ),
+        ]
+    )
+    respx.post(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
+    ).mock(
+        return_value=httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, content=gemini_fallback_sse.encode()
+        )
+    )
+
+    app = create_app(settings.model_copy(update={"RETRY_BACKOFF_MS": 0}))
+    async with app.router.lifespan_context(app):
+        app.state.provider_registry = ProviderRegistry(
+            {
+                "openai": OpenAIAdapter(http_client=app.state.http_client, api_key="sk-test"),
+                "gemini": GeminiAdapter(http_client=app.state.http_client, api_key="AIza-test"),
+                "openrouter": OpenAIAdapter(
+                    http_client=app.state.http_client,
+                    api_key="sk-or-test",
+                    base_url="https://openrouter.ai/api/v1",
+                    name="openrouter",
+                ),
+            }
+        )
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                # Case 1: Normal content after reasoning + mixed reasoning/content
+                r1 = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "openrouter/free",
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "stream": True,
+                    },
+                )
+                assert r1.status_code == 200
+                assert r1.headers["x-tomato-provider"] == "openrouter"
+                frames1, done1 = _parse_sse_lines(r1.text)
+                assert done1 is True
+                assert len(frames1) == 2
+                assert frames1[0]["choices"][0]["delta"] == {"role": "assistant", "content": "pong"}
+                assert frames1[1]["choices"][0]["finish_reason"] == "stop"
+                assert frames1[1]["usage"]["total_tokens"] == 18
+                assert "hidden thought" not in r1.text
+                assert "internal trace" not in r1.text
+                assert "reasoning" not in r1.text
+
+                # Case 2: Stream completion without assistant content (finish_reason="length")
+                r2 = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "openrouter/free",
+                        "messages": [{"role": "user", "content": "short"}],
+                        "max_tokens": 32,
+                        "stream": True,
+                    },
+                )
+                assert r2.status_code == 200
+                frames2, done2 = _parse_sse_lines(r2.text)
+                assert done2 is True
+                assert len(frames2) == 1
+                assert frames2[0]["choices"][0]["delta"] == {"role": "assistant"}
+                assert frames2[0]["choices"][0]["finish_reason"] == "length"
+                assert frames2[0]["usage"]["total_tokens"] == 44
+                assert "exhausted tokens" not in r2.text
+
+                # Case 3: Abrupt reasoning-only stream without output/finish_reason -> falls back to Gemini
+                r3 = await ac.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                    json={
+                        "model": "openrouter/free",
+                        "messages": [{"role": "user", "content": "fallback"}],
+                        "stream": True,
+                    },
+                )
+                assert r3.status_code == 200
+                assert r3.headers["x-tomato-provider"] == "gemini"
+                assert r3.headers["x-tomato-fallback"] == "true"
+                frames3, done3 = _parse_sse_lines(r3.text)
+                assert done3 is True
+                assert "".join(
+                    f["choices"][0]["delta"].get("content", "")
+                    for f in frames3
+                    if f.get("choices")
+                ) == "Fallback ok"
+                assert "aborted reasoning" not in r3.text
+        finally:
+            await _teardown(settings, team_id, raw_key, app.state.redis)

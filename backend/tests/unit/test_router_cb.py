@@ -487,3 +487,166 @@ async def test_openrouter_adapter_stream_and_tools_payload() -> None:
     assert chunks[1].choices[0].finish_reason == "tool_calls"
     assert chunks[1].usage is not None
     assert chunks[1].usage.total_tokens == 20
+
+
+@respx.mock
+async def test_openrouter_stream_suppresses_reasoning_only_and_forwards_content() -> None:
+    sse_body = (
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Let me think"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":null,"reasoning_details":[{"type":"reasoning.text","text":"step two"}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":"","reasoning_content":"secret"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":""},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":" "},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":"world","reasoning":"done thinking","reasoning_details":[{"type":"reasoning.text","text":"internal"}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":null},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-r1","object":"chat.completion.chunk","created":1734880000,"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":18,"total_tokens":30}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_body.encode(),
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key="sk-or-test",
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        chunks = [
+            chunk
+            async for chunk in adapter.chat_completion_stream(
+                NormalizedChatRequest(
+                    model="openrouter/free",
+                    messages=[NormalizedMessage(role="user", content="Say hello")],
+                    stream=True,
+                )
+            )
+        ]
+
+    # Only the 3 content chunks + 1 finish_reason chunk should be emitted
+    assert len(chunks) == 4
+    assert chunks[0].choices[0].delta.role == "assistant"
+    assert chunks[0].choices[0].delta.content == "Hello"
+    assert chunks[1].choices[0].delta.role is None
+    assert chunks[1].choices[0].delta.content == " "
+    assert chunks[2].choices[0].delta.content == "world"
+    assert chunks[3].choices[0].finish_reason == "stop"
+    assert chunks[3].choices[0].delta.content is None
+    assert chunks[3].usage is not None
+    assert chunks[3].usage.total_tokens == 30
+
+    serialized = json.dumps([c.to_openai_dict() for c in chunks])
+    assert "Let me think" not in serialized
+    assert "step two" not in serialized
+    assert "secret" not in serialized
+    assert "done thinking" not in serialized
+    assert "internal" not in serialized
+    assert "reasoning" not in serialized
+
+
+@respx.mock
+async def test_openrouter_stream_completion_without_assistant_content() -> None:
+    # 1. Reasoning-only chunks followed by finish_reason="length" + usage + [DONE]
+    sse_length = (
+        'data: {"id":"gen-or-empty1","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"thinking 1"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-empty1","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"content":null,"reasoning_details":[{"text":"thinking 2"}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-empty1","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":15,"completion_tokens":32,"total_tokens":47}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    # 2. Reasoning-only chunks ending at [DONE] without finish_reason or usage
+    sse_no_finish = (
+        'data: {"id":"gen-or-empty2","object":"chat.completion.chunk","created":1734880000,"model":"liquid/lfm-3-1.7b:free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"only thinking"},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_length.encode(),
+            ),
+            httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_no_finish.encode(),
+            ),
+        ]
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key="sk-or-test",
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        req = NormalizedChatRequest(
+            model="openrouter/free",
+            messages=[NormalizedMessage(role="user", content="Hi")],
+            max_tokens=32,
+            stream=True,
+        )
+        chunks_len = [c async for c in adapter.chat_completion_stream(req)]
+        chunks_abrupt = [c async for c in adapter.chat_completion_stream(req)]
+
+    assert len(chunks_len) == 1
+    assert chunks_len[0].choices[0].delta.role == "assistant"
+    assert chunks_len[0].choices[0].delta.content is None
+    assert chunks_len[0].choices[0].finish_reason == "length"
+    assert chunks_len[0].usage is not None
+    assert chunks_len[0].usage.total_tokens == 47
+
+    assert chunks_abrupt == []
+
+
+@respx.mock
+async def test_openrouter_stream_tool_calls_after_reasoning() -> None:
+    sse_body = (
+        'data: {"id":"gen-or-rt1","object":"chat.completion.chunk","created":1734880000,"model":"openrouter/free","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Should look up ORD-1001"},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-rt1","object":"chat.completion.chunk","created":1734880000,"model":"openrouter/free","choices":[{"index":0,"delta":{"content":null,"reasoning":"calling tool","tool_calls":[{"index":0,"id":"call_or_r1","type":"function","function":{"name":"get_order_details","arguments":"{\\"order_id\\": \\"ORD-1001\\"}"}}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-rt1","object":"chat.completion.chunk","created":1734880000,"model":"openrouter/free","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18,"completion_tokens":11,"total_tokens":29}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_body.encode(),
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key="sk-or-test",
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        chunks = [
+            chunk
+            async for chunk in adapter.chat_completion_stream(
+                NormalizedChatRequest(
+                    model="openrouter/free",
+                    messages=[NormalizedMessage(role="user", content="Check ORD-1001")],
+                    stream=True,
+                )
+            )
+        ]
+
+    assert len(chunks) == 2
+    assert chunks[0].choices[0].delta.role == "assistant"
+    assert chunks[0].choices[0].delta.content is None
+    assert chunks[0].choices[0].delta.tool_calls is not None
+    assert chunks[0].choices[0].delta.tool_calls[0]["function"]["name"] == "get_order_details"
+    assert chunks[1].choices[0].finish_reason == "tool_calls"
+    assert chunks[1].usage is not None
+    assert chunks[1].usage.total_tokens == 29
+    serialized = json.dumps([c.to_openai_dict() for c in chunks])
+    assert "Should look up" not in serialized
+    assert "calling tool" not in serialized

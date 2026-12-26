@@ -65,6 +65,7 @@ from app.providers.base import (
     NormalizedStreamChunk,
     NormalizedUsage,
     ProviderCallError,
+    filter_normalized_stream_chunk,
 )
 from app.providers.registry import ProviderRegistry
 
@@ -1084,7 +1085,7 @@ class GatewayService:
                 fallback_used = True
 
             normalized_req = self._build_normalized_request(payload, candidate.model_name)
-            stream_iter, first_chunk, first_chunk_ms, attempt_err = (
+            stream_iter, first_chunk, first_chunk_ms, pending_roles, sent_roles, attempt_err = (
                 await self._open_stream_first_chunk(
                     candidate=candidate,
                     normalized_req=normalized_req,
@@ -1120,6 +1121,8 @@ class GatewayService:
                     resolved_model=resolved_model,
                     first_chunk=first_chunk,
                     stream_iter=stream_iter,
+                    pending_roles=pending_roles,
+                    sent_roles=sent_roles,
                     fallback_used=fallback_used,
                     fallback_reason=fallback_reason,
                     bypass_cache=bypass_cache,
@@ -1183,19 +1186,30 @@ class GatewayService:
         AsyncIterator[NormalizedStreamChunk] | None,
         NormalizedStreamChunk | None,
         int,
+        dict[int, str],
+        set[int],
         ProviderCallError | None,
     ]:
-        """Buffer the first SSE chunk before committing HTTP 200 so pre-first-byte errors fall back."""
+        """Buffer the first meaningful SSE chunk before committing HTTP 200 so pre-first-byte errors fall back."""
         last_err: ProviderCallError | None = None
 
         for attempt in range(2):
             call_start = time.perf_counter()
+            pending_roles: dict[int, str] = {}
+            sent_roles: set[int] = set()
             stream_iter = candidate.adapter.chat_completion_stream(
                 normalized_req,
                 timeout_sec=self._settings.PROVIDER_STREAM_TIMEOUT_SEC,
             )
             try:
-                first_chunk = await anext(stream_iter)
+                first_chunk: NormalizedStreamChunk | None = None
+                while first_chunk is None:
+                    raw_first = await anext(stream_iter)
+                    first_chunk = filter_normalized_stream_chunk(
+                        raw_first,
+                        pending_roles=pending_roles,
+                        sent_roles=sent_roles,
+                    )
                 first_ms = int((time.perf_counter() - call_start) * 1000)
                 timeline.append(
                     {
@@ -1206,7 +1220,7 @@ class GatewayService:
                         "duration_ms": first_ms,
                     }
                 )
-                return stream_iter, first_chunk, first_ms, None
+                return stream_iter, first_chunk, first_ms, pending_roles, sent_roles, None
             except StopAsyncIteration:
                 await self._close_async_iter(stream_iter)
                 call_ms = int((time.perf_counter() - call_start) * 1000)
@@ -1253,7 +1267,7 @@ class GatewayService:
                 continue
             break
 
-        return None, None, 0, last_err
+        return None, None, 0, {}, set(), last_err
 
     @staticmethod
     async def _close_async_iter(stream_iter: AsyncIterator[NormalizedStreamChunk]) -> None:
@@ -1278,6 +1292,8 @@ class GatewayService:
         resolved_model: str,
         first_chunk: NormalizedStreamChunk,
         stream_iter: AsyncIterator[NormalizedStreamChunk],
+        pending_roles: dict[int, str] | None = None,
+        sent_roles: set[int] | None = None,
         fallback_used: bool,
         fallback_reason: str | None,
         bypass_cache: bool,
@@ -1286,6 +1302,8 @@ class GatewayService:
         redacted_types: list[str],
         timeline: list[dict[str, Any]],
     ) -> AsyncIterator[str]:
+        pending_roles = pending_roles if pending_roles is not None else {}
+        sent_roles = sent_roles if sent_roles is not None else set()
         collected_text: list[str] = []
         collected_tool_names: list[str] = []
         latest_usage: NormalizedUsage | None = first_chunk.usage
@@ -1311,7 +1329,14 @@ class GatewayService:
             _capture_chunk(first_chunk)
             yield f"data: {json.dumps(first_chunk.to_openai_dict())}\n\n"
 
-            async for chunk in stream_iter:
+            async for raw_chunk in stream_iter:
+                chunk = filter_normalized_stream_chunk(
+                    raw_chunk,
+                    pending_roles=pending_roles,
+                    sent_roles=sent_roles,
+                )
+                if chunk is None:
+                    continue
                 _capture_chunk(chunk)
                 yield f"data: {json.dumps(chunk.to_openai_dict())}\n\n"
 

@@ -19,6 +19,7 @@ from app.providers.base import (
     NormalizedStreamDelta,
     NormalizedUsage,
     ProviderCallError,
+    filter_normalized_stream_chunk,
 )
 
 
@@ -221,6 +222,8 @@ class OpenAIAdapter(BaseLLMProvider):
                         retryable=retryable,
                     )
 
+                pending_roles: dict[int, str] = {}
+                sent_roles: set[int] = set()
                 async for line in response.aiter_lines():
                     stripped = line.strip()
                     if not stripped or not stripped.startswith("data:"):
@@ -236,7 +239,14 @@ class OpenAIAdapter(BaseLLMProvider):
                     except ValueError:
                         continue
 
-                    yield self.parse_stream_chunk(chunk_data, fallback_model=request.model)
+                    parsed = self.parse_stream_chunk(
+                        chunk_data,
+                        fallback_model=request.model,
+                        pending_roles=pending_roles,
+                        sent_roles=sent_roles,
+                    )
+                    if parsed is not None:
+                        yield parsed
         except ProviderCallError:
             raise
         except httpx.TimeoutException as exc:
@@ -299,19 +309,28 @@ class OpenAIAdapter(BaseLLMProvider):
         self,
         data: dict[str, Any],
         fallback_model: str,
-    ) -> NormalizedStreamChunk:
-        """Normalize a single OpenAI SSE JSON chunk."""
+        *,
+        pending_roles: dict[int, str] | None = None,
+        sent_roles: set[int] | None = None,
+    ) -> NormalizedStreamChunk | None:
+        """Normalize a single OpenAI SSE JSON chunk, suppressing reasoning-only deltas."""
         raw_choices = data.get("choices") or []
         choices: list[NormalizedStreamChoice] = []
         for idx, item in enumerate(raw_choices):
+            if not isinstance(item, dict):
+                continue
             delta = item.get("delta") or {}
+            if not isinstance(delta, dict):
+                delta = {}
+            raw_role = delta.get("role")
+            raw_content = delta.get("content")
             raw_tool_calls = delta.get("tool_calls")
             choices.append(
                 NormalizedStreamChoice(
                     index=int(item.get("index", idx)),
                     delta=NormalizedStreamDelta(
-                        role=delta.get("role"),
-                        content=delta.get("content"),
+                        role=str(raw_role) if raw_role is not None else None,
+                        content=raw_content if isinstance(raw_content, str) else None,
                         tool_calls=raw_tool_calls if isinstance(raw_tool_calls, list) else None,
                     ),
                     finish_reason=item.get("finish_reason"),
@@ -330,11 +349,16 @@ class OpenAIAdapter(BaseLLMProvider):
                 total_tokens=t_tok,
             )
 
-        return NormalizedStreamChunk(
+        chunk = NormalizedStreamChunk(
             id=str(data.get("id") or f"chatcmpl_{uuid4().hex[:24]}"),
             object="chat.completion.chunk",
             created=int(data.get("created") or time.time()),
             model=str(data.get("model") or fallback_model),
             choices=choices,
             usage=usage_obj,
+        )
+        return filter_normalized_stream_chunk(
+            chunk,
+            pending_roles=pending_roles,
+            sent_roles=sent_roles,
         )
