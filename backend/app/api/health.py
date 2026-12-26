@@ -1,9 +1,12 @@
 """Health and readiness endpoints."""
 
+import logging
+
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
 
 
@@ -19,14 +22,24 @@ async def health_check(request: Request) -> JSONResponse:
         async with session_factory() as session:
             await session.execute(text("SELECT 1"))
         postgres_status = "connected"
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "PostgreSQL health check failed (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
         postgres_status = "error"
 
     try:
         redis_client = request.app.state.redis
         if await redis_client.ping():
             redis_status = "connected"
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Redis health check failed (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
         redis_status = "error"
 
     is_healthy = postgres_status == "connected" and redis_status == "connected"

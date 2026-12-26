@@ -12,11 +12,15 @@ _ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
 _BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
 _POSTGRES_PREFIXES = ("postgres+", "postgresql+")
 _UNSUPPORTED_ASYNCPG_PARAMS = ("channel_binding", "pgbouncer")
+_SSL_TRUTHY_VALUES = {"1", "true", "yes"}
+_SSL_FALSY_VALUES = {"0", "false", "no"}
 
 
 def normalize_database_url(url: str) -> str:
     """Normalize PostgreSQL URLs to use the asyncpg driver and compatible query params."""
     cleaned = url.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
     if not cleaned:
         return cleaned
 
@@ -36,6 +40,12 @@ def normalize_database_url(url: str) -> str:
     if "sslmode" in query:
         sslmode = query.pop("sslmode")
         query.setdefault("ssl", sslmode)
+    if "ssl" in query:
+        ssl_val = query["ssl"].strip().lower()
+        if ssl_val in _SSL_TRUTHY_VALUES:
+            query["ssl"] = "require"
+        elif ssl_val in _SSL_FALSY_VALUES:
+            query["ssl"] = "disable"
     for param in _UNSUPPORTED_ASYNCPG_PARAMS:
         query.pop(param, None)
 

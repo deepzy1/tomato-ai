@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import logging
+from types import SimpleNamespace
 
 import pytest
 
+from app.api.health import health_check
 from app.core.config import Settings, normalize_database_url
 from app.core.errors import GatewayError, openai_error_payload, openai_error_response
 from app.core.security import API_KEY_PREFIX, generate_api_key, hash_api_key, mask_api_key
@@ -129,6 +132,14 @@ def test_openai_error_formatting() -> None:
             "postgresql+asyncpg://user:pass@host:6543/postgres?ssl=require",
         ),
         (
+            "postgresql://postgres.projref:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?ssl=true",
+            "postgresql+asyncpg://postgres.projref:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?ssl=require",
+        ),
+        (
+            "\"postgresql://user:pass@host:5432/postgres?ssl=false\"",
+            "postgresql+asyncpg://user:pass@host:5432/postgres?ssl=disable",
+        ),
+        (
             "sqlite+aiosqlite:///./test.db",
             "sqlite+aiosqlite:///./test.db",
         ),
@@ -155,3 +166,35 @@ async def test_settings_and_engine_use_asyncpg_for_render_database_url(monkeypat
         assert engine.dialect.driver == "asyncpg"
     finally:
         await engine.dispose()
+
+
+async def test_health_check_logs_postgres_exception_on_failure(caplog) -> None:
+    class FailingSessionFactory:
+        def __call__(self):
+            raise ConnectionRefusedError("postgres unreachable on 5432")
+
+    class HealthyRedis:
+        async def ping(self) -> bool:
+            return True
+
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                settings=Settings(_env_file=None),
+                db_session_factory=FailingSessionFactory(),
+                redis=HealthyRedis(),
+            )
+        )
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.api.health"):
+        resp = await health_check(fake_request)
+
+    assert resp.status_code == 503
+    assert json.loads(resp.body) == {
+        "status": "degraded",
+        "postgres": "error",
+        "redis": "connected",
+        "version": "0.1.0",
+    }
+    assert "PostgreSQL health check failed (ConnectionRefusedError)" in caplog.text
