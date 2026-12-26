@@ -69,6 +69,14 @@ MODEL_PRICING_CATALOG: dict[str, ModelPricing] = {
         quality_tier="flagship",
         baseline_latency_ms=1250,
     ),
+    "openrouter/free": ModelPricing(
+        model="openrouter/free",
+        provider="openrouter",
+        input_inr_per_1k=Decimal("0.0000"),
+        output_inr_per_1k=Decimal("0.0000"),
+        quality_tier="standard",
+        baseline_latency_ms=900,
+    ),
 }
 
 
@@ -88,6 +96,8 @@ def get_model_pricing(model: str) -> ModelPricing | None:
         return MODEL_PRICING_CATALOG["gemini-2.0-flash"]
     if normalized.startswith("gpt-"):
         return MODEL_PRICING_CATALOG["gpt-4o-mini"]
+    if normalized.startswith("openrouter/") or normalized.endswith(":free"):
+        return MODEL_PRICING_CATALOG["openrouter/free"]
     return None
 
 

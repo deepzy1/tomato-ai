@@ -240,3 +240,97 @@ async def test_provider_registry_resolution() -> None:
 
         t4 = registry.resolve("auto", "BEST_QUALITY")
         assert (t4.provider_name, t4.model_name) == ("openai", "gpt-4o")
+
+        three_provider_registry = ProviderRegistry(
+            {
+                "openai": OpenAIAdapter(http_client=client, api_key="k1"),
+                "gemini": GeminiAdapter(http_client=client, api_key="k2"),
+                "openrouter": OpenAIAdapter(
+                    http_client=client,
+                    api_key="k3",
+                    base_url="https://openrouter.ai/api/v1",
+                    name="openrouter",
+                ),
+            }
+        )
+        assert three_provider_registry.provider_names == ["openai", "gemini", "openrouter"]
+        t5 = three_provider_registry.resolve("openrouter/free", "CHEAPEST")
+        assert (t5.provider_name, t5.model_name) == ("openrouter", "openrouter/free")
+        assert t5.adapter.name == "openrouter"
+
+
+@respx.mock
+async def test_openrouter_adapter_endpoint_auth_and_error_mapping() -> None:
+    route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "id": "gen-or-123",
+                    "object": "chat.completion",
+                    "created": 1734880000,
+                    "model": "openrouter/free",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Hello from OpenRouter!"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+                },
+            ),
+            httpx.Response(429, json={"error": {"message": "Free tier rate limit"}}),
+        ]
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key="sk-or-test-key",
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        assert adapter.name == "openrouter"
+
+        resp = await adapter.chat_completion(
+            NormalizedChatRequest(
+                model="openrouter/free",
+                messages=[NormalizedMessage(role="user", content="Hi")],
+            )
+        )
+        assert route.call_count == 1
+        assert route.calls[0].request.headers["authorization"] == "Bearer sk-or-test-key"
+        assert resp.model == "openrouter/free"
+        assert resp.choices[0].message.content == "Hello from OpenRouter!"
+        assert calculate_cost_inr("openrouter/free", 1000, 500) == Decimal("0.000000")
+        assert get_model_pricing("openrouter/free") is not None
+        assert get_model_pricing("openrouter/free").provider == "openrouter"
+
+        with pytest.raises(ProviderCallError) as exc_info:
+            await adapter.chat_completion(
+                NormalizedChatRequest(
+                    model="openrouter/free",
+                    messages=[NormalizedMessage(role="user", content="Hi")],
+                )
+            )
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.retryable is True
+        assert exc_info.value.provider == "openrouter"
+
+        missing_adapter = OpenAIAdapter(
+            http_client=client,
+            api_key=None,
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        with pytest.raises(ProviderCallError) as missing_exc:
+            await missing_adapter.chat_completion(
+                NormalizedChatRequest(
+                    model="openrouter/free",
+                    messages=[NormalizedMessage(role="user", content="Hi")],
+                )
+            )
+        assert missing_exc.value.status_code == 503
+        assert missing_exc.value.provider == "openrouter"
+        assert "OPENROUTER_API_KEY" in missing_exc.value.detail

@@ -383,11 +383,18 @@ async def admin_system_health(request: Request) -> dict[str, Any]:
         failure_window_seconds=settings.CB_FAILURE_WINDOW_SECONDS,
     )
     latencies = await get_provider_latencies(redis_client, registry.provider_names)
-    for pname, display in (("openai", "OpenAI Upstream Adapter"), ("gemini", "Google Gemini Adapter")):
+    provider_keys = {
+        "openai": settings.OPENAI_API_KEY,
+        "gemini": settings.GEMINI_API_KEY,
+        "openrouter": settings.OPENROUTER_API_KEY,
+    }
+    for pname, display in (
+        ("openai", "OpenAI Upstream Adapter"),
+        ("gemini", "Google Gemini Adapter"),
+        ("openrouter", "OpenRouter Upstream Adapter"),
+    ):
         cb_info = await cb.get_status(pname)
-        configured = bool(
-            settings.OPENAI_API_KEY if pname == "openai" else settings.GEMINI_API_KEY
-        )
+        configured = bool(provider_keys.get(pname))
         p_status = "Operational" if (configured and cb_info["state"] == CB_STATE_CLOSED) else (
             "Degraded" if cb_info["state"] != CB_STATE_CLOSED else "Unconfigured"
         )
@@ -455,6 +462,9 @@ async def admin_analytics_overview(
                 func.coalesce(
                     func.sum(case((Trace.provider == "gemini", Trace.cost_inr), else_=0)), 0
                 ).label("gemini_cost"),
+                func.coalesce(
+                    func.sum(case((Trace.provider == "openrouter", Trace.cost_inr), else_=0)), 0
+                ).label("openrouter_cost"),
             )
             .where(Trace.created_at >= cutoff)
             .group_by(day_bucket)
@@ -470,12 +480,16 @@ async def admin_analytics_overview(
             r.day.date().isoformat(): {
                 "openai_cost_inr": round(float(r.openai_cost or 0.0), 6),
                 "gemini_cost_inr": round(float(r.gemini_cost or 0.0), 6),
+                "openrouter_cost_inr": round(float(r.openrouter_cost or 0.0), 6),
             }
             for r in prov_rows
             if r.day is not None
         }
         for point in timeseries:
-            extra = prov_by_day.get(point["date"], {"openai_cost_inr": 0.0, "gemini_cost_inr": 0.0})
+            extra = prov_by_day.get(
+                point["date"],
+                {"openai_cost_inr": 0.0, "gemini_cost_inr": 0.0, "openrouter_cost_inr": 0.0},
+            )
             point.update(extra)
 
         live_trace_count = int(
@@ -520,9 +534,18 @@ async def admin_analytics_overview(
         cooldown_seconds=settings.CB_COOLDOWN_SECONDS,
         failure_window_seconds=settings.CB_FAILURE_WINDOW_SECONDS,
     )
-    ewma = await get_provider_latencies(redis_client, ["openai", "gemini"])
+    ewma = await get_provider_latencies(redis_client, ["openai", "gemini", "openrouter"])
     provider_cards: list[dict[str, Any]] = []
-    for pname, display in (("openai", "OpenAI"), ("gemini", "Google Gemini")):
+    provider_keys = {
+        "openai": settings.OPENAI_API_KEY,
+        "gemini": settings.GEMINI_API_KEY,
+        "openrouter": settings.OPENROUTER_API_KEY,
+    }
+    for pname, display in (
+        ("openai", "OpenAI"),
+        ("gemini", "Google Gemini"),
+        ("openrouter", "OpenRouter"),
+    ):
         cb_info = await cb.get_status(pname)
         prow = prov_summary_rows.get(pname)
         reqs = int(prow.requests) if prow else 0
@@ -533,9 +556,7 @@ async def admin_analytics_overview(
             {
                 "name": pname,
                 "display_name": display,
-                "configured": bool(
-                    settings.OPENAI_API_KEY if pname == "openai" else settings.GEMINI_API_KEY
-                ),
+                "configured": bool(provider_keys.get(pname)),
                 "circuit_breaker": cb_info["state"],
                 "availability_pct": avail,
                 "avg_latency_ms": avg_lat,
@@ -908,11 +929,18 @@ async def admin_list_providers(request: Request) -> dict[str, Any]:
         stats_map = {r.provider: r for r in rows}
 
     providers_out: list[dict[str, Any]] = []
-    for pname, display in (("openai", "OpenAI"), ("gemini", "Google Gemini")):
+    provider_keys = {
+        "openai": settings.OPENAI_API_KEY,
+        "gemini": settings.GEMINI_API_KEY,
+        "openrouter": settings.OPENROUTER_API_KEY,
+    }
+    for pname, display in (
+        ("openai", "OpenAI"),
+        ("gemini", "Google Gemini"),
+        ("openrouter", "OpenRouter"),
+    ):
         cb_status = await cb.get_status(pname)
-        configured = bool(
-            settings.OPENAI_API_KEY if pname == "openai" else settings.GEMINI_API_KEY
-        )
+        configured = bool(provider_keys.get(pname))
         models = [
             m.model
             for m in MODEL_PRICING_CATALOG.values()
@@ -1644,6 +1672,10 @@ async def admin_get_settings(request: Request) -> dict[str, Any]:
             "gemini": {
                 "configured": bool(settings.GEMINI_API_KEY),
                 "masked_preview": _mask_secret_preview(settings.GEMINI_API_KEY),
+            },
+            "openrouter": {
+                "configured": bool(settings.OPENROUTER_API_KEY),
+                "masked_preview": _mask_secret_preview(settings.OPENROUTER_API_KEY),
             },
         },
         "flags": {

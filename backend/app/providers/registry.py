@@ -17,6 +17,7 @@ _EXPLICIT_MODEL_PROVIDERS: dict[str, str] = {
     "gemini-3.5-flash-lite": "gemini",
     "gemini-3-flash-preview": "gemini",
     "gemini-1.5-pro": "gemini",
+    "openrouter/free": "openrouter",
 }
 
 
@@ -57,6 +58,9 @@ class ProviderRegistry:
             model_name = normalized_model
         elif lowered.startswith("gemini-"):
             provider_name = "gemini"
+            model_name = normalized_model
+        elif lowered.startswith("openrouter/") or "/" in lowered:
+            provider_name = "openrouter"
             model_name = normalized_model
         else:
             policy_key = (routing_policy or "CHEAPEST").strip().upper()

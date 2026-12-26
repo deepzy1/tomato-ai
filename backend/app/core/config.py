@@ -30,6 +30,7 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: str | None = None
     GEMINI_API_KEY: str | None = None
+    OPENROUTER_API_KEY: str | None = None
 
     ENABLE_EVAL_TEST_HOOKS: bool = False
     USD_TO_INR_RATE: float = 85.0

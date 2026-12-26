@@ -557,3 +557,31 @@ async def test_live_gemini_session4_ai_operations() -> None:
                         await session.delete(tr)
                 await session.commit()
             await _cleanup_live_team(live_settings, raw_key, team_id, app.state.redis)
+
+
+async def test_live_openrouter_free() -> None:
+    """Verify live OpenRouter request via OpenAIAdapter and gateway using openrouter/free."""
+    settings = get_settings()
+    api_key = os.getenv("OPENROUTER_API_KEY") or settings.OPENROUTER_API_KEY
+    if not api_key:
+        pytest.skip("OPENROUTER_API_KEY is not configured")
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key=api_key,
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        resp = await adapter.chat_completion(
+            NormalizedChatRequest(
+                model="openrouter/free",
+                messages=[NormalizedMessage(role="user", content="Reply with one word: pong")],
+                max_tokens=16,
+                temperature=0.0,
+            )
+        )
+
+    assert resp.choices
+    assert resp.choices[0].message.content
+    assert resp.usage.total_tokens > 0

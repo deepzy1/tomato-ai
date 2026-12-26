@@ -45,11 +45,27 @@ class OpenAIAdapter(BaseLLMProvider):
         api_key: str | None,
         base_url: str = "https://api.openai.com/v1",
         connect_timeout_sec: float = 3.0,
+        name: str = "openai",
     ) -> None:
+        self.name = name
         self._http_client = http_client
         self._api_key = (api_key or "").strip()
         self._base_url = base_url.rstrip("/")
         self._connect_timeout_sec = connect_timeout_sec
+
+    def _display_label(self) -> str:
+        if self.name == "openrouter":
+            return "OpenRouter"
+        if self.name == "openai":
+            return "OpenAI"
+        return self.name
+
+    def _missing_key_detail(self) -> str:
+        if self.name == "openrouter":
+            return "OPENROUTER_API_KEY is not configured"
+        if self.name == "openai":
+            return "OPENAI_API_KEY is not configured"
+        return f"{self.name.upper()}_API_KEY is not configured"
 
     def build_payload(
         self,
@@ -111,7 +127,7 @@ class OpenAIAdapter(BaseLLMProvider):
         if not self._api_key:
             raise ProviderCallError(
                 status_code=503,
-                detail="OPENAI_API_KEY is not configured",
+                detail=self._missing_key_detail(),
                 provider=self.name,
                 retryable=False,
             )
@@ -133,14 +149,14 @@ class OpenAIAdapter(BaseLLMProvider):
         except httpx.TimeoutException as exc:
             raise ProviderCallError(
                 status_code=504,
-                detail=f"OpenAI request timed out: {exc}",
+                detail=f"{self._display_label()} request timed out: {exc}",
                 provider=self.name,
                 retryable=True,
             ) from exc
         except httpx.RequestError as exc:
             raise ProviderCallError(
                 status_code=502,
-                detail=f"OpenAI network error: {exc}",
+                detail=f"{self._display_label()} network error: {exc}",
                 provider=self.name,
                 retryable=True,
             ) from exc
@@ -159,7 +175,7 @@ class OpenAIAdapter(BaseLLMProvider):
         except ValueError as exc:
             raise ProviderCallError(
                 status_code=502,
-                detail="OpenAI returned invalid JSON",
+                detail=f"{self._display_label()} returned invalid JSON",
                 provider=self.name,
                 retryable=True,
             ) from exc
@@ -175,7 +191,7 @@ class OpenAIAdapter(BaseLLMProvider):
         if not self._api_key:
             raise ProviderCallError(
                 status_code=503,
-                detail="OPENAI_API_KEY is not configured",
+                detail=self._missing_key_detail(),
                 provider=self.name,
                 retryable=False,
             )
@@ -226,14 +242,14 @@ class OpenAIAdapter(BaseLLMProvider):
         except httpx.TimeoutException as exc:
             raise ProviderCallError(
                 status_code=504,
-                detail=f"OpenAI stream timed out: {exc}",
+                detail=f"{self._display_label()} stream timed out: {exc}",
                 provider=self.name,
                 retryable=True,
             ) from exc
         except httpx.RequestError as exc:
             raise ProviderCallError(
                 status_code=502,
-                detail=f"OpenAI stream network error: {exc}",
+                detail=f"{self._display_label()} stream network error: {exc}",
                 provider=self.name,
                 retryable=True,
             ) from exc

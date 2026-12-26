@@ -376,3 +376,114 @@ async def test_openai_adapter_stream_and_tools_payload() -> None:
     assert chunks[1].choices[0].finish_reason == "stop"
     assert chunks[1].usage is not None
     assert chunks[1].usage.total_tokens == 12
+
+
+async def test_router_three_providers_openrouter_explicit_and_auto_fallback() -> None:
+    redis = FakeRedis()
+    client = httpx.AsyncClient()
+    registry = ProviderRegistry(
+        {
+            "openai": OpenAIAdapter(http_client=client, api_key="sk-test"),
+            "gemini": GeminiAdapter(http_client=client, api_key="AIza-test"),
+            "openrouter": OpenAIAdapter(
+                http_client=client,
+                api_key="sk-or-test",
+                base_url="https://openrouter.ai/api/v1",
+                name="openrouter",
+            ),
+        }
+    )
+
+    assert parse_chaos_header("fail-provider=openrouter") == "openrouter"
+
+    explicit_or = await resolve_route_candidates(
+        requested_model="openrouter/free",
+        routing_policy="CHEAPEST",
+        registry=registry,
+        redis_client=redis,
+    )
+    assert [(c.provider_name, c.model_name) for c in explicit_or] == [
+        ("openrouter", "openrouter/free"),
+        ("gemini", "gemini-2.0-flash"),
+        ("openai", "gpt-4o-mini"),
+    ]
+
+    cheapest = await resolve_route_candidates(
+        requested_model="auto",
+        routing_policy="CHEAPEST",
+        registry=registry,
+        redis_client=redis,
+    )
+    assert [(c.provider_name, c.model_name) for c in cheapest] == [
+        ("gemini", "gemini-2.0-flash"),
+        ("openai", "gpt-4o-mini"),
+        ("openrouter", "openrouter/free"),
+    ]
+
+    await redis.set(f"{LATENCY_KEY_PREFIX}openrouter", "150.0")
+    await redis.set(f"{LATENCY_KEY_PREFIX}gemini", "650.0")
+    await redis.set(f"{LATENCY_KEY_PREFIX}openai", "780.0")
+    fastest_or = await resolve_route_candidates(
+        requested_model="auto",
+        routing_policy="FASTEST",
+        registry=registry,
+        redis_client=redis,
+    )
+    assert fastest_or[0].provider_name == "openrouter"
+    assert fastest_or[0].model_name == "openrouter/free"
+
+
+@respx.mock
+async def test_openrouter_adapter_stream_and_tools_payload() -> None:
+    sse_body = (
+        'data: {"id":"gen-or-s1","object":"chat.completion.chunk","created":1734880000,"model":"openrouter/free","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_or_1","type":"function","function":{"name":"get_order_details","arguments":"{\\"order_id\\": \\"ORD-1001\\"}"}}]},"finish_reason":null}]}\n\n'
+        'data: {"id":"gen-or-s1","object":"chat.completion.chunk","created":1734880000,"model":"openrouter/free","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":14,"completion_tokens":6,"total_tokens":20}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_body.encode(),
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAIAdapter(
+            http_client=client,
+            api_key="sk-or-test",
+            base_url="https://openrouter.ai/api/v1",
+            name="openrouter",
+        )
+        chunks = [
+            chunk
+            async for chunk in adapter.chat_completion_stream(
+                NormalizedChatRequest(
+                    model="openrouter/free",
+                    messages=[NormalizedMessage(role="user", content="Check ORD-1001")],
+                    tools=[
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_order_details",
+                                "description": "Get order info",
+                                "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+                            },
+                        }
+                    ],
+                    tool_choice="auto",
+                    stream=True,
+                )
+            )
+        ]
+
+    assert route.called
+    sent_payload = json.loads(route.calls[0].request.content)
+    assert sent_payload["model"] == "openrouter/free"
+    assert sent_payload["tools"][0]["function"]["name"] == "get_order_details"
+    assert sent_payload["stream"] is True
+    assert len(chunks) == 2
+    assert chunks[0].choices[0].delta.tool_calls is not None
+    assert chunks[1].choices[0].finish_reason == "tool_calls"
+    assert chunks[1].usage is not None
+    assert chunks[1].usage.total_tokens == 20

@@ -296,6 +296,13 @@ async def run_worker_loop(settings: Settings | None = None) -> None:
                 api_key=cfg.GEMINI_API_KEY,
                 connect_timeout_sec=cfg.PROVIDER_CONNECT_TIMEOUT_SEC,
             ),
+            "openrouter": OpenAIAdapter(
+                http_client=http_client,
+                api_key=cfg.OPENROUTER_API_KEY,
+                base_url="https://openrouter.ai/api/v1",
+                connect_timeout_sec=cfg.PROVIDER_CONNECT_TIMEOUT_SEC,
+                name="openrouter",
+            ),
         }
     )
 

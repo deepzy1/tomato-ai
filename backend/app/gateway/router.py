@@ -17,11 +17,13 @@ EWMA_ALPHA = 0.3
 _PROVIDER_BASELINE_LATENCY_MS: dict[str, float] = {
     "gemini": 650.0,
     "openai": 780.0,
+    "openrouter": 900.0,
 }
 
 _PROVIDER_STANDARD_MODEL: dict[str, str] = {
     "gemini": "gemini-2.0-flash",
     "openai": "gpt-4o-mini",
+    "openrouter": "openrouter/free",
 }
 
 _PROVIDER_FLAGSHIP_MODEL: dict[str, str] = {
@@ -36,6 +38,7 @@ _EXPLICIT_FALLBACK_MODEL: dict[str, tuple[str, str]] = {
     "gemini-3.5-flash-lite": ("openai", "gpt-4o-mini"),
     "gemini-3-flash-preview": ("openai", "gpt-4o"),
     "gemini-1.5-pro": ("openai", "gpt-4o"),
+    "openrouter/free": ("gemini", "gemini-2.0-flash"),
 }
 
 
@@ -94,7 +97,7 @@ async def get_provider_latencies(
     providers: list[str] | None = None,
 ) -> dict[str, float]:
     """Read current rolling EWMA latencies from Redis, falling back to baseline defaults."""
-    target_providers = providers or ["gemini", "openai"]
+    target_providers = providers or ["gemini", "openai", "openrouter"]
     latencies: dict[str, float] = {}
     keys = [f"{LATENCY_KEY_PREFIX}{p}" for p in target_providers]
     try:
@@ -128,6 +131,8 @@ def _is_explicit_model(requested_model: str) -> tuple[bool, str | None, str]:
         return True, "openai", normalized
     if lowered.startswith("gemini-"):
         return True, "gemini", normalized
+    if lowered.startswith("openrouter/") or "/" in lowered:
+        return True, "openrouter", normalized
     # Unrecognized model names fall back to policy-based auto routing
     return False, None, normalized
 
@@ -169,6 +174,21 @@ async def resolve_route_candidates(
                     adapter=fb_adapter,
                 )
             )
+        if explicit_provider == "openrouter":
+            for extra_provider in ("gemini", "openai"):
+                if extra_provider in (explicit_provider, fb_provider):
+                    continue
+                extra_adapter = registry.get(extra_provider)
+                if extra_adapter is not None:
+                    candidates.append(
+                        RouteCandidate(
+                            provider_name=extra_provider,
+                            model_name=_PROVIDER_STANDARD_MODEL.get(
+                                extra_provider, "gpt-4o-mini"
+                            ),
+                            adapter=extra_adapter,
+                        )
+                    )
         return candidates
 
     policy = (routing_policy or "CHEAPEST").strip().upper()
@@ -178,6 +198,7 @@ async def resolve_route_candidates(
         ordered_pairs = [
             ("openai", _PROVIDER_FLAGSHIP_MODEL["openai"]),
             ("gemini", _PROVIDER_FLAGSHIP_MODEL["gemini"]),
+            ("openrouter", _PROVIDER_STANDARD_MODEL["openrouter"]),
         ]
     elif policy == "FASTEST":
         latencies = await get_provider_latencies(redis_client, registered)
@@ -193,11 +214,12 @@ async def resolve_route_candidates(
             for p in ordered_providers
         ]
     else:
-        # CHEAPEST (default): sort standard models by total cost per 1K tokens ascending
+        # CHEAPEST (default): sort primary paid providers by cost, keeping openrouter as fallback
         standard_candidates = [
             (
                 p,
                 _PROVIDER_STANDARD_MODEL[p],
+                1 if p == "openrouter" else 0,
                 float(
                     MODEL_PRICING_CATALOG[_PROVIDER_STANDARD_MODEL[p]].input_inr_per_1k
                     + MODEL_PRICING_CATALOG[_PROVIDER_STANDARD_MODEL[p]].output_inr_per_1k
@@ -206,8 +228,8 @@ async def resolve_route_candidates(
             for p in registered
             if p in _PROVIDER_STANDARD_MODEL
         ]
-        standard_candidates.sort(key=lambda item: item[2])
-        ordered_pairs = [(p, m) for p, m, _ in standard_candidates]
+        standard_candidates.sort(key=lambda item: (item[2], item[3]))
+        ordered_pairs = [(p, m) for p, m, _, _ in standard_candidates]
 
     for provider_name, candidate_model in ordered_pairs:
         adapter = registry.get(provider_name)

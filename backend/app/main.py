@@ -46,6 +46,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 api_key=settings.GEMINI_API_KEY,
                 connect_timeout_sec=settings.PROVIDER_CONNECT_TIMEOUT_SEC,
             ),
+            "openrouter": OpenAIAdapter(
+                http_client=http_client,
+                api_key=settings.OPENROUTER_API_KEY,
+                base_url="https://openrouter.ai/api/v1",
+                connect_timeout_sec=settings.PROVIDER_CONNECT_TIMEOUT_SEC,
+                name="openrouter",
+            ),
         }
     )
 

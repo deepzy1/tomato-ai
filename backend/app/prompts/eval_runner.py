@@ -209,9 +209,16 @@ def build_registry_executor(
         temperature: float,
     ) -> EvalExecutionOutput:
         pricing = get_model_pricing(model)
-        provider_name = pricing.provider if pricing else (
-            "openai" if model.lower().startswith("gpt-") else "gemini"
-        )
+        if pricing is not None:
+            provider_name = pricing.provider
+        else:
+            lowered = model.lower()
+            if lowered.startswith("gpt-"):
+                provider_name = "openai"
+            elif lowered.startswith("openrouter/") or "/" in lowered:
+                provider_name = "openrouter"
+            else:
+                provider_name = "gemini"
         adapter = provider_registry.get(provider_name)
         if adapter is None:
             raise RuntimeError(f"Provider '{provider_name}' is not registered for model '{model}'")

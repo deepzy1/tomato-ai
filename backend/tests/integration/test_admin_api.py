@@ -206,7 +206,9 @@ async def test_admin_prompts_evals_cache_providers_traces_health(
         # Providers & Circuit Breaker toggle
         r_prov = await client.get("/api/admin/providers")
         assert r_prov.status_code == 200
-        assert len(r_prov.json()["items"]) == 2
+        provider_items = r_prov.json()["items"]
+        assert len(provider_items) == 3
+        assert [p["name"] for p in provider_items] == ["openai", "gemini", "openrouter"]
 
         r_cb_open = await client.post(
             "/api/admin/providers/openai/circuit-breaker",
@@ -222,6 +224,19 @@ async def test_admin_prompts_evals_cache_providers_traces_health(
         assert r_cb_reset.status_code == 200
         assert r_cb_reset.json()["state"] == "CLOSED"
 
+        r_or_cb_open = await client.post(
+            "/api/admin/providers/openrouter/circuit-breaker",
+            json={"state": "OPEN"},
+        )
+        assert r_or_cb_open.status_code == 200
+        assert r_or_cb_open.json()["state"] == "OPEN"
+        r_or_cb_reset = await client.post(
+            "/api/admin/providers/openrouter/circuit-breaker",
+            json={"action": "reset"},
+        )
+        assert r_or_cb_reset.status_code == 200
+        assert r_or_cb_reset.json()["state"] == "CLOSED"
+
         # Cache, Guardrails, Traces, Analytics, Health, Audit Logs, Settings
         assert (await client.get("/api/admin/cache")).status_code == 200
         assert (
@@ -232,7 +247,9 @@ async def test_admin_prompts_evals_cache_providers_traces_health(
         assert (await client.get("/api/admin/analytics/overview")).status_code == 200
         assert (await client.get("/api/admin/health")).status_code == 200
         assert (await client.get("/api/admin/audit-logs")).status_code == 200
-        assert (await client.get("/api/admin/settings")).status_code == 200
+        r_settings = await client.get("/api/admin/settings")
+        assert r_settings.status_code == 200
+        assert "openrouter" in r_settings.json()["providers"]
     finally:
         async with app.state.db_session_factory() as session:
             if created_run_id:

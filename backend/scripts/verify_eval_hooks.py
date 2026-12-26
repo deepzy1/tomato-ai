@@ -24,7 +24,7 @@ def run_verification(base_url: str) -> None:
         r_prov = client.get(f"{base}/api/eval/providers")
         assert r_prov.status_code == 200, f"/api/eval/providers failed: {r_prov.text}"
         providers = r_prov.json().get("providers")
-        assert providers == ["openai", "gemini"], f"Unexpected providers: {providers}"
+        assert providers == ["openai", "gemini", "openrouter"], f"Unexpected providers: {providers}"
         print(f"[PASS] GET /api/eval/providers -> {providers}")
 
         # 3. Create Eval Team (RPM=3 for quick 429 check + gambling topic block)

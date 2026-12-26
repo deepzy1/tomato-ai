@@ -41,6 +41,7 @@ def test_hash_api_key_is_deterministic_sha256() -> None:
 def test_settings_defaults_without_provider_keys(monkeypatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("ENABLE_EVAL_TEST_HOOKS", raising=False)
     monkeypatch.delenv("USD_TO_INR_RATE", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
@@ -53,6 +54,7 @@ def test_settings_defaults_without_provider_keys(monkeypatch) -> None:
     assert cfg.ENABLE_EVAL_TEST_HOOKS is False
     assert cfg.OPENAI_API_KEY is None
     assert cfg.GEMINI_API_KEY is None
+    assert cfg.OPENROUTER_API_KEY is None
 
 
 def test_openai_error_formatting() -> None:
