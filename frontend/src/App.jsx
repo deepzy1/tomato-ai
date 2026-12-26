@@ -317,10 +317,10 @@ export default function App() {
           <div className="flex items-center justify-between px-2 py-1.5 rounded-md border border-[#E8E8E8] bg-[#FAFAFA]">
             <div className="flex items-center gap-2 min-w-0">
               <div className="w-7 h-7 rounded-full bg-[#FFF1F1] border border-[#FAD4D4] text-[#D93636] text-[11px] font-semibold flex items-center justify-center shrink-0">
-                AK
+                DR
               </div>
               <div className="min-w-0">
-                <div className="text-[12px] font-medium text-[#252525] truncate">Aarav Kulkarni</div>
+                <div className="text-[12px] font-medium text-[#252525] truncate">Deepak R</div>
                 <div className="text-[10px] text-[#737373] truncate">Platform Admin</div>
               </div>
             </div>
